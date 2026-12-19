@@ -55,7 +55,7 @@ def send(lines):
         print(text); return
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
     if not tok or not chat:
-        print('Telegram secrets missing; alerts were:\n' + text); return
+        print('Telegram secrets missing:', 'TELEGRAM_BOT_TOKEN' if not tok else '', 'TELEGRAM_CHAT_ID' if not chat else '', '; alerts were:\n' + text); return
     body = urllib.parse.urlencode({'chat_id': chat, 'text': text}).encode()
     for i in range(3):
         try:
