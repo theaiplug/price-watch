@@ -18,8 +18,8 @@ import json, os, time, urllib.request, urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
 JOB_SUP, CHUMP_SUP, FLOOR = 974.09e6, 1e9, 4e6
-GT = 'https://api.geckoterminal.com/api/v2/networks/solana/pools/HAUVBmNthCFmG9SRXMvZ1GAXNpU955hkPdSAsC2cx4C8/ohlcv/'
-TOK = '&currency=usd&token=9Pq7aLAbhDG2tTnS22cm6kuysZVcZpLFE368HWuypump'
+GTP = {'JOB': ('solana', 'HAUVBmNthCFmG9SRXMvZ1GAXNpU955hkPdSAsC2cx4C8', '9Pq7aLAbhDG2tTnS22cm6kuysZVcZpLFE368HWuypump'),
+       'CHUMP': ('robinhood', '0x714442e9a611f8561a7df108d6d925132937cfb8', '0x0e0d2c89a5a019fe1cf762e5e33187631dacc21b')}
 DS = {'CHUMP': 'https://api.dexscreener.com/latest/dex/pairs/robinhood/0x714442e9a611f8561a7df108d6d925132937cfb8',
       'JOB': 'https://api.dexscreener.com/latest/dex/pairs/solana/HAUVBmNthCFmG9SRXMvZ1GAXNpU955hkPdSAsC2cx4C8'}
 SUP = {'CHUMP': CHUMP_SUP, 'JOB': JOB_SUP}
@@ -42,8 +42,9 @@ def price(name):
     except Exception:
         return None
 
-def candles(kind, agg, limit):
-    d = get(f'{GT}{kind}?aggregate={agg}&limit={limit}{TOK}')
+def candles(kind, agg, limit, coin='JOB'):
+    net, pool, tok = GTP[coin]
+    d = get(f'https://api.geckoterminal.com/api/v2/networks/{net}/pools/{pool}/ohlcv/{kind}?aggregate={agg}&limit={limit}&currency=usd&token={tok}')
     try:
         return sorted(d['data']['attributes']['ohlcv_list'])  # [t, o, h, l, c, v]
     except Exception:
@@ -86,6 +87,7 @@ def main():
     st = json.load(open(SF)) if os.path.exists(SF) else {}
     st.setdefault('hit', {'CHUMP': [], 'JOB': []}); st.setdefault('mc_fired', {}); st.setdefault('rebal', 'in')
     st.setdefault('mode', 'default'); st.setdefault('tr', None); st.setdefault('tr_t', None)
+    st.setdefault('below', {}); st.setdefault('crash_t', {}); st.setdefault('low7', {})
     st.setdefault('run', False); st.setdefault('pk', 0); st.setdefault('last_sig_t', 0)
     if cfg.get('pump_mode') is True: st['mode'] = 'pump'
     if cfg.get('pump_mode') is False: st['mode'] = 'default'
@@ -114,6 +116,39 @@ def main():
                 al.append(f'📈 {n} MARKET CAP ${mc/1e6:.2f}M crossed ${lv/1e6:.2f}M.')
             elif mc < 0.75 * lv:
                 st['mc_fired'][k] = False
+
+    # 2b. downside lines, e.g. {"JOB": [1450000, 1150000]}: fire once when market cap falls to the line, re-arm 15% above it
+    for n, levels in cfg.get('below', {}).items():
+        p = px.get(n)
+        if p is None: continue
+        mc = p * SUP[n]
+        for lv in levels:
+            k = f'{n}:{lv}'
+            if mc <= lv and not st['below'].get(k):
+                st['below'][k] = True
+                al.append(f'🔻 {n} MARKET CAP DOWN TO ${mc/1e6:.2f}M (line ${lv/1e6:.2f}M).')
+            elif mc > 1.15 * lv:
+                st['below'][k] = False
+
+    # 2c. crash check and new 7-day low, per coin, from 5-minute and hourly candles
+    cr = cfg.get('crash', {'h1': -0.20, 'h4': -0.30})
+    for n in ('CHUMP', 'JOB'):
+        f5 = candles('minute', 5, 60, n)
+        if f5 and len(f5) >= 49:
+            p = f5[-1][4]; d1 = p / f5[-13][4] - 1; d4 = p / f5[-49][4] - 1
+            if (d1 <= cr['h1'] or d4 <= cr['h4']) and time.time() - st['crash_t'].get(n, 0) >= 2 * 3600:
+                st['crash_t'][n] = time.time()
+                al.append(f'🚨 {n} FAST DROP: {d1*100:+.0f}% in 1h, {d4*100:+.0f}% in 4h, now ${p*SUP[n]/1e6:.2f}M. '
+                          f'Rarer than 99% of hours in its history. Check for a hack, a team-wallet sell or a rug before buying the dip.')
+        h1 = candles('hour', 1, 180, n)
+        if h1 and len(h1) > 30:
+            p = h1[-1][4]; ref = [x[3] for x in h1[-169:-6]]
+            lo = min(ref) if ref else None
+            if lo and p < lo and not st['low7'].get(n):
+                st['low7'][n] = True
+                al.append(f'📉 {n} NEW 7-DAY LOW: ${p*SUP[n]/1e6:.2f}M, under the week\'s low of ${lo*SUP[n]/1e6:.2f}M.')
+            elif lo and p > 1.1 * lo:
+                st['low7'][n] = False
 
     # 3. rebalance (k = holdings ratio, never amounts)
     r = cfg.get('rebal')
