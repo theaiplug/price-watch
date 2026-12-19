@@ -1,0 +1,35 @@
+name: live-watch
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: 'Send a test message to Telegram'
+        type: boolean
+        default: false
+concurrency: live-watch
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: live-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: live-watch/state.json
+          key: watch-state-${{ github.run_id }}
+          restore-keys: watch-state-
+      - run: python3 live-watch/live_watch.py
+        env:
+          WATCH_CONFIG: ${{ secrets.WATCH_CONFIG }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ inputs.send_test && '1' || '' }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: live-watch/state.json
+          key: watch-state-${{ github.run_id }}
