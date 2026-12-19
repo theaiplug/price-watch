@@ -80,6 +80,8 @@ def ct_now():
     return time.strftime('%a %b %d, %I:%M %p', t).replace(' 0', ' ') + (' CDT' if off == 5 else ' CT')
 
 def main():
+    if not os.environ.get('WATCH_CONFIG'):
+        print('WATCH_CONFIG secret not set yet; nothing to check'); return
     cfg = json.loads(os.environ['WATCH_CONFIG'])
     st = json.load(open(SF)) if os.path.exists(SF) else {}
     st.setdefault('hit', {'CHUMP': [], 'JOB': []}); st.setdefault('mc_fired', {}); st.setdefault('rebal', 'in')
