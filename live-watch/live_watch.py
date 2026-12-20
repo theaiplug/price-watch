@@ -248,7 +248,7 @@ def main():
             print('JOB trade feed not read this run; bot-flow check skipped')
 
     json.dump(st, open(SF, 'w'))
-    status ={n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
+    status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
     if al:
         send([f'🕐 {ct_now()}'] + al)
