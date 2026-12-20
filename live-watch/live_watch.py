@@ -8,12 +8,14 @@ Alerts:
   - JOB PUMP MODE ON      JOB closes >20% above its prior-7-day high (days 8..1 back)
   - JOB VOLUME FADING     pump mode only, market cap >= $4M: a run >= +40% from its low whose last-2h
                           volume falls under 60% of the run's peak hourly volume (5-minute candles, rolling hour)
+  - JOB BOTS SELLING/BUYING  a watched wallet group (WATCH_CONFIG "bots") net-sells or net-buys past its line
+                          in the last ~15 minutes of public trades (30-minute cooldown per group and side)
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
 this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
 Run with DRY_RUN=1 to print alerts instead of sending them.
 """
-import json, os, time, urllib.request, urllib.parse
+import calendar, json, os, time, urllib.request, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
@@ -197,8 +199,56 @@ def main():
     else:
         print('JOB candles not read this run; pump checks skipped')
 
+    # 6. JOB bot flow: net buying/selling by watched wallet groups over the last ~15 minutes of trades.
+    #    Wallet lists come from WATCH_CONFIG "bots" (never this repo), e.g.
+    #    {"bots": {"outside": [...], "team": [...]}, "bot_alert": {"outside": 500000, "team": 300000, "mins": 15}}
+    bots = cfg.get('bots') or {}
+    if bots:
+        ba = cfg.get('bot_alert', {}); mins = ba.get('mins', 15)
+        net, pool, _ = GTP['JOB']
+        d = None
+        for i in range(3):
+            try:
+                req = urllib.request.Request(f'https://api.geckoterminal.com/api/v2/networks/{net}/pools/{pool}/trades',
+                                             headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    d = json.loads(r.read()); break
+            except Exception:
+                time.sleep(10 * (i + 1))
+        if d and d.get('data'):
+            tr = [t['attributes'] for t in d['data']]
+            ts = lambda a: calendar.timegm(time.strptime(a['block_timestamp'][:19], '%Y-%m-%dT%H:%M:%S'))
+            since = time.time() - mins * 60
+            oldest = min(ts(a) for a in tr)
+            cover = min(mins, (time.time() - oldest) / 60)
+            st.setdefault('bot_t', {})
+            sets = {g: set(ws) for g, ws in bots.items()}
+            flows = {}
+            for g, ws in sets.items():
+                n_ = 0.0; usd = 0.0; k = 0
+                for a in tr:
+                    if a['tx_from_address'] in ws and ts(a) >= since:
+                        buy = a['kind'] == 'buy'
+                        amt = float(a['to_token_amount'] if buy else a['from_token_amount'])
+                        n_ += amt if buy else -amt; usd += float(a['volume_in_usd']) * (1 if buy else -1); k += 1
+                flows[g] = (n_, usd, k)
+            label = {'outside': 'OUTSIDE BOTS', 'team': 'TEAM BOTS'}
+            for g, (n_, usd, k) in flows.items():
+                th = ba.get(g, 500000)
+                side = 'sell' if n_ <= -th else ('buy' if n_ >= th else None)
+                if side and time.time() - st['bot_t'].get(f'{g}:{side}', 0) >= 30 * 60:
+                    st['bot_t'][f'{g}:{side}'] = time.time()
+                    others = ', '.join(f"{label.get(o, o)} {v[0]/1e6:+.2f}M" for o, v in flows.items() if o != g)
+                    jm = px['JOB'] * JOB_SUP / 1e6 if px['JOB'] else 0
+                    al.append(f"{'⚠️' if side == 'sell' else '🟢'} JOB {label.get(g, g.upper())} "
+                              f"{'SELLING' if side == 'sell' else 'BUYING'}: net {n_/1e6:+.2f}M JOB ({'-' if usd < 0 else '+'}${abs(usd):,.0f}) "
+                              f"in the last {cover:.0f} min, {k} trades. JOB ${jm:.2f}M. Others: {others or 'none'}.")
+            print(json.dumps({'bot_flow': {g: round(v[0]) for g, v in flows.items()}, 'cover_min': round(cover, 1)}))
+        else:
+            print('JOB trade feed not read this run; bot-flow check skipped')
+
     json.dump(st, open(SF, 'w'))
-    status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
+    status ={n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
     if al:
         send([f'🕐 {ct_now()}'] + al)
