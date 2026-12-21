@@ -9,6 +9,7 @@ Alerts:
   - JOB VOLUME FADING     pump mode only, market cap >= $4M: a run >= +40% from its low whose last-2h
                           volume falls under 60% of the run's peak hourly volume (5-minute candles, rolling hour)
   - JOB PUSH BATCH / TEAM SELLING METER  new wallets buying only; count of listed team wallets selling
+  - CHUMP <GROUP> BUY       a wallet in a WATCH_CONFIG "chump_groups" list adds 500,000+ CHUMP within an hour
   - JOB BOTS SELLING/BUYING  a watched wallet group (WATCH_CONFIG "bots") net-sells or net-buys past its line
                           in the last ~15 minutes of public trades (30-minute cooldown per group and side)
 
@@ -16,7 +17,7 @@ Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG s
 this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
 Run with DRY_RUN=1 to print alerts instead of sending them.
 """
-import calendar, json, os, time, urllib.request, urllib.parse
+import calendar, hashlib, json, os, time, urllib.request, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
@@ -52,6 +53,50 @@ def candles(kind, agg, limit, coin='JOB'):
         return sorted(d['data']['attributes']['ohlcv_list'])  # [t, o, h, l, c, v]
     except Exception:
         return None
+
+RH_RPC = 'https://rpc.mainnet.chain.robinhood.com'
+CHUMP_T = '0x0e0d2c89a5a019fe1cf762e5e33187631dacc21b'
+XFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+
+def rh(body, tries=4):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(RH_RPC, json.dumps(body).encode(), {'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except Exception:
+            time.sleep(2 * (i + 1))
+    return None
+
+def chump_bals(ws):
+    """CHUMP balance (whole tokens) per wallet, read from the public chain RPC in batches. Missing = read failed."""
+    out = {}
+    for i in range(0, len(ws), 20):
+        part = ws[i:i + 20]
+        d = rh([{'jsonrpc': '2.0', 'id': j, 'method': 'eth_call',
+                 'params': [{'to': CHUMP_T, 'data': '0x70a08231' + '0' * 24 + w[2:].lower()}, 'latest']} for j, w in enumerate(part)])
+        for x in d if isinstance(d, list) else []:
+            try: out[part[x['id']]] = int(x['result'], 16) / 1e18
+            except Exception: pass
+        time.sleep(0.5)
+    return out
+
+def chump_sources(w, secs):
+    """Who sent CHUMP to wallet w over the last `secs` seconds: {sender: amount}. Best effort."""
+    try:
+        head = int(rh({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})['result'], 16)
+        b = head - int(secs / 0.12); src = {}
+        while b < head:
+            e = min(b + 4999, head)
+            d = rh({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs', 'params': [{'address': CHUMP_T, 'fromBlock': hex(b), 'toBlock': hex(e),
+                    'topics': [XFER, None, '0x' + '0' * 24 + w[2:].lower()]}]})
+            for l in (d or {}).get('result') or []:
+                f = '0x' + l['topics'][1][26:]
+                src[f] = src.get(f, 0) + int(l['data'], 16) / 1e18
+            b = e + 1
+        return src
+    except Exception:
+        return {}
 
 def send(lines):
     text = '\n\n'.join(lines)
@@ -285,6 +330,32 @@ def main():
                 print(json.dumps({'push_batch': len(batch), 'push_net': round(bnet)}))
         else:
             print('JOB trade feed not read this run; bot-flow check skipped')
+
+    # 8. CHUMP group buys: WATCH_CONFIG "chump_groups" = {"October": [wallets], ...}. A wallet whose CHUMP balance
+    #    rises by chump_buy.min (default 500,000) within chump_buy.mins (default 60) is reported once, then re-based.
+    cg = cfg.get('chump_groups') or {}
+    if cg:
+        cb = cfg.get('chump_buy', {}); th = cb.get('min', 500000); win = cb.get('mins', 60) * 60
+        grp_of = {w.lower(): g for g, ws in cg.items() for w in ws}
+        bal = chump_bals(list(grp_of)); hist = st.setdefault('cg', {}); now = time.time(); n_al = 0
+        for w, b in bal.items():
+            k = hashlib.sha256(w.encode()).hexdigest()[:12]  # state keeps no wallet address
+            h = [x for x in hist.get(k, []) if now - x[0] <= win + 150]
+            if h and b - h[0][1] >= th:
+                b = min(b, chump_bals([w]).get(w, h[0][1]))  # read again: one odd balance read must not alert
+                if b - h[0][1] >= th:
+                    src = chump_sources(w, now - h[0][0] + 120)
+                    moved = sum(v for f, v in src.items() if f in grp_of)
+                    top = max(src, key=src.get) if src else None
+                    how = ('source not read' if not src else
+                           f'{moved/1e6:.2f}M of it came from other watched wallets (a move, not a buy)' if moved >= 0.5 * (b - h[0][1]) else
+                           f'{len(src)} sender(s), most from {top[:10]} (pool or swap route = a market buy)')
+                    cm = px['CHUMP'] * CHUMP_SUP / 1e6 if px['CHUMP'] else 0
+                    al.append(f"🟢 CHUMP {grp_of[w].upper()} BUY: {w} added {(b-h[0][1])/1e6:.2f}M CHUMP in the last "
+                              f"{(now-h[0][0])/60:.0f} min ({h[0][1]/1e6:.2f}M -> {b/1e6:.2f}M). {how}. CHUMP ${cm:.2f}M.")
+                    h = []; n_al += 1
+            h.append([round(now), round(b)]); hist[k] = h
+        print(json.dumps({'chump_groups_read': len(bal), 'of': len(grp_of), 'buy_alerts': n_al}))
 
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
