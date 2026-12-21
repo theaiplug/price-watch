@@ -8,6 +8,7 @@ Alerts:
   - JOB PUMP MODE ON      JOB closes >20% above its prior-7-day high (days 8..1 back)
   - JOB VOLUME FADING     pump mode only, market cap >= $4M: a run >= +40% from its low whose last-2h
                           volume falls under 60% of the run's peak hourly volume (5-minute candles, rolling hour)
+  - JOB PUSH BATCH / TEAM SELLING METER  new wallets buying only; count of listed team wallets selling
   - JOB BOTS SELLING/BUYING  a watched wallet group (WATCH_CONFIG "bots") net-sells or net-buys past its line
                           in the last ~15 minutes of public trades (30-minute cooldown per group and side)
 
@@ -244,6 +245,44 @@ def main():
                               f"{'SELLING' if side == 'sell' else 'BUYING'}: net {n_/1e6:+.2f}M JOB ({'-' if usd < 0 else '+'}${abs(usd):,.0f}) "
                               f"in the last {cover:.0f} min, {k} trades. JOB ${jm:.2f}M. Others: {others or 'none'}.")
             print(json.dumps({'bot_flow': {g: round(v[0]) for g, v in flows.items()}, 'cover_min': round(cover, 1)}))
+
+            # 7. JOB push batch + team-selling meter, from the same trades (WATCH_CONFIG "meter" wallets, "push" thresholds).
+            #    Push batch: several wallets outside every known list each buying only, in more than one clip.
+            #    Meter: how many of the listed team wallets net sold in the window.
+            per = {}
+            for a in tr:
+                if ts(a) < since: continue
+                buy = a['kind'] == 'buy'
+                amt = float(a['to_token_amount'] if buy else a['from_token_amount'])
+                x = per.setdefault(a['tx_from_address'], [0.0, 0, 0, 0.0])  # net JOB, buys, sells, usd
+                x[0] += amt if buy else -amt; x[1 if buy else 2] += 1
+                x[3] += float(a['volume_in_usd']) * (1 if buy else -1)
+            jm = px['JOB'] * JOB_SUP / 1e6 if px['JOB'] else 0
+            meter = set(cfg.get('meter') or [])
+            known = meter.union(*sets.values()) if sets else meter
+            pc = cfg.get('push', {})
+            batch = [(w, x) for w, x in per.items() if w not in known and x[2] == 0
+                     and x[1] >= pc.get('min_trades', 2) and x[0] >= pc.get('min_net', 150000)]
+            bnet = sum(x[0] for _, x in batch); allbuy = sum(x[0] for x in per.values() if x[0] > 0)
+            if (len(batch) >= pc.get('min_wallets', 5) and bnet >= pc.get('min_total', 1500000)
+                    and time.time() - st['bot_t'].get('push', 0) >= 60 * 60):
+                st['bot_t']['push'] = time.time()
+                al.append(f"🚀 JOB PUSH BATCH? {len(batch)} new wallets bought only, {bnet/1e6:.2f}M JOB "
+                          f"(${sum(x[3] for _, x in batch):,.0f}) in the last {cover:.0f} min = "
+                          f"{100*bnet/max(allbuy,1):.0f}% of net buying. JOB ${jm:.2f}M. "
+                          f"Wallets: {', '.join(w[:6] for w, _ in sorted(batch, key=lambda b: -b[1][0])[:8])}.")
+            if meter:
+                sellers = [(w, x) for w, x in per.items() if w in meter and x[0] < 0]
+                n = len(sellers); sold = -sum(x[0] for _, x in sellers)
+                tier = next((t for t in (20, 12, 5) if n >= t), 0)
+                if tier and (tier > st.get('meter_tier', 0) or time.time() - st['bot_t'].get('meter', 0) >= 60 * 60):
+                    st['bot_t']['meter'] = time.time()
+                    al.append(f"📉 JOB TEAM SELLING METER: {n} team wallets net sold {sold/1e6:.2f}M JOB in the last "
+                              f"{cover:.0f} min. JOB ${jm:.2f}M. (Past runs: about 9 selling early, 15 mid-run, 25 at the top.)")
+                st['meter_tier'] = tier
+                print(json.dumps({'meter_sellers': n, 'meter_sold': round(sold), 'push_batch': len(batch), 'push_net': round(bnet)}))
+            else:
+                print(json.dumps({'push_batch': len(batch), 'push_net': round(bnet)}))
         else:
             print('JOB trade feed not read this run; bot-flow check skipped')
 
