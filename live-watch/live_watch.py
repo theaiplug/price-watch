@@ -141,12 +141,17 @@ def main():
     if cfg.get('pump_mode') is False: st['mode'] = 'default'
     al = []
     px = {n: price(n) for n in ('CHUMP', 'JOB')}
-    print(json.dumps({'levels_loaded': {k: {n: len(v) for n, v in (cfg.get(k) or {}).items()} for k in ('sells', 'rebuys')}}))
 
     # 1. ladder sell levels
     for n in ('CHUMP', 'JOB'):
         p = px[n]
         if p is None: continue
+        # when the levels for a coin change, start over: levels already under the price count as hit, without an alert
+        sig = hashlib.sha256(json.dumps([cfg.get('sells', {}).get(n, []), cfg.get('rebuys', {}).get(n, [])]).encode()).hexdigest()[:12]
+        if st.setdefault('lv_sig', {}).get(n) != sig:
+            st['hit'][n] = [i for i, lv in enumerate(cfg.get('sells', {}).get(n, [])) if p >= lv]
+            st.setdefault('rb', {})[n] = []
+            st['lv_sig'][n] = sig
         for i, lv in enumerate(cfg.get('sells', {}).get(n, [])):
             if p >= lv and i not in st['hit'][n]:
                 st['hit'][n].append(i)
@@ -161,6 +166,8 @@ def main():
                 st['rb'][n].append(i)
                 al.append(f'🛒 {n} REBUY LEVEL {i+1} HIT: ${p:.6f} ≤ ${lv:.6f} (market cap ${p*SUP[n]/1e6:.2f}M). '
                           f'The rebuy for sell {i+1} should be filling. Ask for new levels based on the new low.')
+
+    print(json.dumps({'levels_loaded': {q: {n: len(v) for n, v in (cfg.get(q) or {}).items()} for q in ('sells', 'rebuys')}, 'sells_hit': st['hit'], 'rebuys_hit': st.get('rb', {})}))
 
     # 2. market-cap lines, e.g. {"JOB": [4000000, 7660000]}
     for n, levels in cfg.get('mcap_levels', {}).items():
