@@ -98,13 +98,52 @@ def chump_sources(w, secs):
     except Exception:
         return {}
 
-def send(lines):
-    text = '\n\n'.join(lines)
+def my_holdings(cfg, px):
+    """Owner's own coin totals, read live from the chain each time an alert is sent.
+    Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved."""
+    mine = cfg.get('mine') or {}
+    out, total = [], 0.0
+    try:
+        ws = mine.get('CHUMP') or []
+        if ws:
+            b = chump_bals(ws); amt = sum(b.get(w.lower(), b.get(w, 0)) for w in ws) if len(b) == len(ws) else None
+            if amt is not None and px.get('CHUMP'):
+                out.append(f"{amt/1e6:.3f}M CHUMP (${amt*px['CHUMP']:,.0f})"); total += amt * px['CHUMP']
+    except Exception:
+        pass
+    try:
+        ws = mine.get('JOB') or []
+        if ws:
+            amt = 0.0
+            for w in ws:
+                body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'getTokenAccountsByOwner',
+                                   'params': [w, {'mint': GTP['JOB'][2]}, {'encoding': 'jsonParsed'}]}).encode()
+                d = None
+                for i in range(3):
+                    try:
+                        d = json.load(urllib.request.urlopen(urllib.request.Request('https://api.mainnet-beta.solana.com', data=body,
+                                      headers={'Content-Type': 'application/json'}), timeout=20))
+                        if 'result' in d: break
+                    except Exception:
+                        d = None
+                    time.sleep(2)
+                if not d or 'result' not in d: raise RuntimeError('read failed')
+                amt += sum(float(a['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for a in d['result']['value'])
+            if px.get('JOB'):
+                out.append(f"{amt/1e6:.3f}M JOB (${amt*px['JOB']:,.0f})"); total += amt * px['JOB']
+    except Exception:
+        pass
+    if not out: return None
+    return '👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if len(out) > 1 else '')
+
+def send(lines, private=None):
+    public_text = '\n\n'.join(lines)
+    text = public_text + ('\n\n' + private if private else '')
     if os.environ.get('DRY_RUN'):
-        print(text); return
+        print(public_text); return
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
     if not tok or not chat:
-        print('Telegram secrets missing:', 'TELEGRAM_BOT_TOKEN' if not tok else '', 'TELEGRAM_CHAT_ID' if not chat else '', '; alerts were:\n' + text); return
+        print('Telegram secrets missing:', 'TELEGRAM_BOT_TOKEN' if not tok else '', 'TELEGRAM_CHAT_ID' if not chat else '', '; alerts were:\n' + public_text); return
     body = urllib.parse.urlencode({'chat_id': chat, 'text': text}).encode()
     for i in range(3):
         try:
@@ -377,10 +416,12 @@ def main():
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
+    hold = my_holdings(cfg, px) if (al or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    print(json.dumps({'holdings_line': bool(hold), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()}}))
     if al:
-        send([f'🕐 {ct_now()}'] + al)
+        send([f'🕐 {ct_now()}'] + al, hold)
     if os.environ.get('SEND_TEST'):
-        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"])
+        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"], hold)
 
 if __name__ == '__main__':
     main()
