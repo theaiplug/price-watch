@@ -98,7 +98,7 @@ def chump_sources(w, secs):
     except Exception:
         return {}
 
-def my_holdings(cfg, px):
+def my_holdings(cfg, px, amts=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
     Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved."""
     mine = cfg.get('mine') or {}
@@ -109,6 +109,7 @@ def my_holdings(cfg, px):
             b = chump_bals(ws); amt = sum(b.get(w.lower(), b.get(w, 0)) for w in ws) if len(b) == len(ws) else None
             if amt is not None and px.get('CHUMP'):
                 out.append(f"{amt/1e6:.3f}M CHUMP (${amt*px['CHUMP']:,.0f})"); total += amt * px['CHUMP']
+                if amts is not None: amts['CHUMP'] = amt
     except Exception:
         pass
     try:
@@ -131,10 +132,40 @@ def my_holdings(cfg, px):
                 amt += sum(float(a['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for a in d['result']['value'])
             if px.get('JOB'):
                 out.append(f"{amt/1e6:.3f}M JOB (${amt*px['JOB']:,.0f})"); total += amt * px['JOB']
+                if amts is not None: amts['JOB'] = amt
     except Exception:
         pass
     if not out: return None
     return '👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if len(out) > 1 else '')
+
+COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
+
+def plan_lines(cfg, st, px, amts):
+    """How many coins each open level means, worked out from the live totals. Private text: never logged.
+    Config: "slices": {"JOB": [0.15, 0.25, 0.25]} = share of the full position sold at each sell level (shares, not amounts);
+    optional "sold_px": {"CHUMP": {"0": 0.00133}} = the price a sell was really made at, when it differs from the level."""
+    def q(x): return f'{x/1e6:.2f}M' if x >= 1e6 else f'{x/1e3:.0f}K'
+    out = []
+    for n in ('CHUMP', 'JOB'):
+        sl, have = (cfg.get('slices') or {}).get(n), amts.get(n)
+        if not sl or not have or not px.get(n): continue
+        sells, rebuys = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
+        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
+        gone = sum(sl[i] for i in hit if i not in rb and i < len(sl))   # sold and not bought back yet
+        if gone >= 0.95: continue
+        base = have / (1 - gone)
+        rows = []
+        for i, lv in enumerate(sells):
+            if i in hit or i >= len(sl): continue
+            c = sl[i] * base
+            rows.append(f'• Sell {q(c)} {n} ({100*c/have:.0f}% of what you hold) at ${lv*SUP[n]/1e6:.2f}M ≈ ${c*lv:,.0f}')
+        for i in sorted(hit):
+            if i in rb or i >= len(rebuys) or i >= len(sl): continue
+            spx = ((cfg.get('sold_px') or {}).get(n) or {}).get(str(i)) or sells[i]
+            cash = sl[i] * base * spx * (1 - COST[n])
+            rows.append(f'• Buy back about {q(cash*(1-COST[n])/rebuys[i])} {n} at ${rebuys[i]*SUP[n]/1e6:.3g}M (needs about ${cash:,.0f})')
+        if rows: out.append('\n'.join(rows))
+    return ('📋 Your levels\n' + '\n'.join(out)) if out else None
 
 def send(lines, private=None):
     public_text = '\n\n'.join(lines)
@@ -456,9 +487,12 @@ def main():
     reqs = owner_requests()
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
     other = bool(reqs) and not asked
-    hold = my_holdings(cfg, px) if (al or asked or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
-    print(json.dumps({'holdings_line': bool(hold), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
+    amts = {}
+    hold = my_holdings(cfg, px, amts) if (al or asked or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    plan = plan_lines(cfg, st, px, amts) if hold else None
+    print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
+    if hold and plan: hold = hold + '\n\n' + plan
     if al:
         send([f'🕐 {ct_now()}'] + al, hold)
     if asked:
