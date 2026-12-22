@@ -149,8 +149,17 @@ def main():
         for i, lv in enumerate(cfg.get('sells', {}).get(n, [])):
             if p >= lv and i not in st['hit'][n]:
                 st['hit'][n].append(i)
-                al.append(f'💰 {n} SELL LEVEL {i+1} HIT: ${p:.6f} ≥ ${lv:.6f} (market cap ${p*SUP[n]/1e6:.2f}M). '
-                          f'Sell {i+1} should be filling; place its 3 rebuys now.')
+                rb = (cfg.get('rebuys', {}).get(n) or [])
+                tail = (f'Sell {i+1} should be filling; place its rebuy at ${rb[i]:.6f} (market cap ${rb[i]*SUP[n]/1e6:.2f}M) now.'
+                        if i < len(rb) else f'Sell {i+1} should be filling; place its 3 rebuys now.')
+                al.append(f'💰 {n} SELL LEVEL {i+1} HIT: ${p:.6f} ≥ ${lv:.6f} (market cap ${p*SUP[n]/1e6:.2f}M). ' + tail)
+        # 1b. rebuy levels, e.g. {"JOB": [0.00126, 0.00144]}: rebuy i only alerts after sell i was hit
+        st.setdefault('rb', {}).setdefault(n, [])
+        for i, lv in enumerate(cfg.get('rebuys', {}).get(n, [])):
+            if i in st['hit'][n] and i not in st['rb'][n] and p <= lv:
+                st['rb'][n].append(i)
+                al.append(f'🛒 {n} REBUY LEVEL {i+1} HIT: ${p:.6f} ≤ ${lv:.6f} (market cap ${p*SUP[n]/1e6:.2f}M). '
+                          f'The rebuy for sell {i+1} should be filling. Ask for new levels based on the new low.')
 
     # 2. market-cap lines, e.g. {"JOB": [4000000, 7660000]}
     for n, levels in cfg.get('mcap_levels', {}).items():
