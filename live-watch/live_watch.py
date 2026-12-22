@@ -136,7 +136,12 @@ def my_holdings(cfg, px, amts=None):
     except Exception:
         pass
     if not out: return None
-    return '👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if len(out) > 1 else '')
+    missed = [n for n in ('CHUMP', 'JOB') if (mine.get(n) or []) and not any(f'M {n} ' in o for o in out)]
+    both = len(out) > 1
+    if missed: out.append(' and '.join(missed) + ' balance not read this time')
+    caps = ' · '.join(f"{n} ${px[n]*SUP[n]/1e6:.2f}M" for n in ('CHUMP', 'JOB') if px.get(n))
+    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '')
+            + (f'\n📊 Market cap now: {caps}' if caps else ''))
 
 COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
 
