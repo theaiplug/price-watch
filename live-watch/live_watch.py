@@ -171,6 +171,8 @@ def main():
     if not os.environ.get('WATCH_CONFIG'):
         print('WATCH_CONFIG secret not set yet; nothing to check'); return
     cfg = json.loads(os.environ['WATCH_CONFIG'])
+    # Which config is loaded: section names and a short fingerprint only (no levels, wallets or amounts are printed).
+    print(json.dumps({'config_sections': sorted(cfg.keys()), 'config_id': hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:12]}))
     st = json.load(open(SF)) if os.path.exists(SF) else {}
     st.setdefault('hit', {'CHUMP': [], 'JOB': []}); st.setdefault('mc_fired', {}); st.setdefault('rebal', 'in')
     st.setdefault('mode', 'default'); st.setdefault('tr', None); st.setdefault('tr_t', None)
