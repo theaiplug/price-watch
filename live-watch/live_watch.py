@@ -141,6 +141,7 @@ def main():
     if cfg.get('pump_mode') is False: st['mode'] = 'default'
     al = []
     px = {n: price(n) for n in ('CHUMP', 'JOB')}
+    print(json.dumps({'levels_loaded': {k: {n: len(v) for n, v in (cfg.get(k) or {}).items()} for k in ('sells', 'rebuys')}}))
 
     # 1. ladder sell levels
     for n in ('CHUMP', 'JOB'):
