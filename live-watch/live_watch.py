@@ -153,6 +153,41 @@ def send(lines, private=None):
             time.sleep(5)
     raise SystemExit('Telegram send failed')
 
+def owner_requests():
+    """Texts the owner sent to the bot since the last run. Only messages from the configured chat count; anyone else is ignored.
+    Returns a list of message texts, or None when the read failed. Nothing from the messages is logged."""
+    tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
+    if not tok or not chat or os.environ.get('DRY_RUN'):
+        return []
+    try:
+        base = f'https://api.telegram.org/bot{tok}/getUpdates?timeout=0'
+        ups = (json.load(urllib.request.urlopen(base, timeout=20)).get('result')) or []
+        if ups:  # mark them read so each request is answered once
+            urllib.request.urlopen(base + f"&offset={ups[-1]['update_id'] + 1}", timeout=20)
+        return [((u.get('message') or {}).get('text') or '') for u in ups
+                if str(((u.get('message') or {}).get('chat') or {}).get('id')) == str(chat)]
+    except Exception:
+        return None
+
+def wants_holdings(text):
+    t = text.strip().lower().lstrip('/').split('@')[0]
+    return t in ('h', 'bal', 'balance', 'bags', 'my bags', 'coins', 'status') or t.startswith('hold')
+
+def levels_line(cfg, st, px):
+    """Where each coin sits against the next sell alert and any armed buy-back alert (levels only, no amounts)."""
+    out = []
+    for n in ('CHUMP', 'JOB'):
+        if not px.get(n): continue
+        s, r = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
+        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
+        part = f"{n} ${px[n]*SUP[n]/1e6:.2f}M"
+        nxt = [s[i] for i in range(len(s)) if i not in hit]
+        if nxt: part += f" · next sell alert ${nxt[0]*SUP[n]/1e6:.2f}M ({(nxt[0]/px[n]-1)*100:+.0f}%)"
+        armed = [r[i] for i in range(len(r)) if i in hit and i not in rb]
+        if armed: part += f" · buy-back alert ${max(armed)*SUP[n]/1e6:.3g}M ({(max(armed)/px[n]-1)*100:+.0f}%)"
+        out.append(part)
+    return '\n'.join(out)
+
 def ct_now():
     # America/Chicago: CST (UTC-6) from the first Sunday of Nov to the second Sunday of Mar, else CDT (UTC-5)
     u = time.gmtime()
@@ -418,10 +453,18 @@ def main():
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
-    hold = my_holdings(cfg, px) if (al or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
-    print(json.dumps({'holdings_line': bool(hold), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()}}))
+    reqs = owner_requests()
+    asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
+    other = bool(reqs) and not asked
+    hold = my_holdings(cfg, px) if (al or asked or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    print(json.dumps({'holdings_line': bool(hold), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
+                      'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
     if al:
         send([f'🕐 {ct_now()}'] + al, hold)
+    if asked:
+        send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
+    elif other:
+        send([f'🕐 {ct_now()}', 'Send "holdings" and I will reply with your CHUMP and JOB totals, their value, and where each coin sits against your levels. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
         send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"], hold)
 
