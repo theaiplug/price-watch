@@ -8,7 +8,8 @@ Alerts:
   - JOB PUMP MODE ON      JOB closes >20% above its prior-7-day high (days 8..1 back)
   - JOB VOLUME FADING     pump mode only, market cap >= $4M: a run >= +40% from its low whose last-2h
                           volume falls under 60% of the run's peak hourly volume (5-minute candles, rolling hour)
-  - JOB PUSH BATCH / TEAM SELLING METER  new wallets buying only; count of listed team wallets selling
+  - JOB PUSH BATCH / TEAM SELLING METER  new wallets buying only (must hold for two checks in a row, see push_confirm);
+                          count of listed team wallets selling
   - CHUMP <GROUP> BUY       a wallet in a WATCH_CONFIG "chump_groups" list adds 500,000+ CHUMP within an hour
   - JOB BOTS SELLING/BUYING  a watched wallet group (WATCH_CONFIG "bots") net-sells or net-buys past its line
                           in the last ~15 minutes of public trades (30-minute cooldown per group and side);
@@ -178,6 +179,18 @@ def fast_drop(n, f5, p, st, dc, now):
         st['fd'][n] = [round(now), p]
         return d, ref, rt, sum(c[5] for c in recent)
     return None
+
+def push_confirm(ps, ok, now, wait=240):
+    """A push batch only counts once it has shown up in two checks in a row, at least `wait` seconds apart: dip-buying
+    bots that sell straight back are out of the buy-only list by the next 5-minute run. ps = saved {'t0', 'last'}.
+    Returns how many seconds the batch has held when it is confirmed, else None."""
+    if not ok:
+        ps['t0'] = ps['last'] = 0
+        return None
+    if now - ps.get('last', 0) > 12 * 60: ps['t0'] = now  # a new batch starts its own clock
+    ps['last'] = now
+    held = now - ps['t0']
+    return held if held >= wait else None
 
 def my_holdings(cfg, px, amts=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
@@ -642,13 +655,15 @@ def main():
             batch = [(w, x) for w, x in per.items() if w not in known and x[2] == 0
                      and x[1] >= pc.get('min_trades', 2) and x[0] >= pc.get('min_net', 150000)]
             bnet = sum(x[0] for _, x in batch); allbuy = sum(x[0] for x in per.values() if x[0] > 0)
-            if (len(batch) >= pc.get('min_wallets', 5) and bnet >= pc.get('min_total', 1500000)
-                    and time.time() - st['bot_t'].get('push', 0) >= 60 * 60):
+            held = push_confirm(st.setdefault('push_ok', {'t0': 0, 'last': 0}),
+                                len(batch) >= pc.get('min_wallets', 5) and bnet >= pc.get('min_total', 1500000),
+                                time.time(), pc.get('confirm_min', 4) * 60)
+            if held is not None and time.time() - st['bot_t'].get('push', 0) >= 60 * 60:
                 st['bot_t']['push'] = time.time()
                 al.append(f"🚀 JOB PUSH BATCH? {len(batch)} new wallets bought only, {bnet/1e6:.2f}M JOB "
                           f"(${sum(x[3] for _, x in batch):,.0f}) in the last {cover:.0f} min = "
-                          f"{100*bnet/max(allbuy,1):.0f}% of net buying. JOB ${jm:.2f}M. "
-                          f"Wallets: {', '.join(w[:6] for w, _ in sorted(batch, key=lambda b: -b[1][0])[:8])}.")
+                          f"{100*bnet/max(allbuy,1):.0f}% of net buying, and still buying only {held/60:.0f} min after the first check. "
+                          f"JOB ${jm:.2f}M. Wallets: {', '.join(w[:6] for w, _ in sorted(batch, key=lambda b: -b[1][0])[:8])}.")
             if meter:
                 sellers = [(w, x) for w, x in per.items() if w in meter and x[0] < 0]
                 n = len(sellers); sold = -sum(x[0] for _, x in sellers)
@@ -659,9 +674,11 @@ def main():
                     al.append(f"📉 JOB TEAM SELLING METER: {n} team wallets net sold {sold/1e6:.2f}M JOB in the last "
                               f"{cover:.0f} min. JOB ${jm:.2f}M. (Past runs: about 9 selling early, 15 mid-run, 25 at the top.)")
                 st['meter_tier'] = tier
-                print(json.dumps({'meter_sellers': n, 'meter_sold': round(sold), 'push_batch': len(batch), 'push_net': round(bnet)}))
+                print(json.dumps({'meter_sellers': n, 'meter_sold': round(sold), 'push_batch': len(batch), 'push_net': round(bnet),
+                                  'push_waiting': bool(st['push_ok'].get('t0')) and held is None}))
             else:
-                print(json.dumps({'push_batch': len(batch), 'push_net': round(bnet)}))
+                print(json.dumps({'push_batch': len(batch), 'push_net': round(bnet),
+                                  'push_waiting': bool(st['push_ok'].get('t0')) and held is None}))
         else:
             print('JOB trade feed not read this run; bot-flow check skipped')
 
