@@ -358,12 +358,13 @@ def flow_eval(n, c15, p, fs, fc, now):
                       on volume <= vfrac of the biggest of the three before it
       BOUNCE ON VOLUME  same drop, a finished candle up 2%+ on bounce_mult+ (1.5x) the average of the four before it
     Thresholds come from a 52-day test on 15-minute candles. Cooldowns: cool_min (120) for STALLING, buy_cool_min
-    (240) shared by the two buy-side signals; min_vol skips signals built on near-empty candles."""
+    (240) for each of the two buy-side signals separately; min_vol skips signals built on near-empty candles."""
     out = []
     if not c15 or len(c15) < 30 or not p: return out
     X, vf, tn, near = fc.get('stretch', 0.20), fc.get('vfrac', 0.5), fc.get('turn', 0.05), fc.get('near', 0.12)
     D, bm, cool = fc.get('drop', 0.20), fc.get('bounce_mult', 1.5), fc.get('cool_min', 120) * 60
-    bcool = fc.get('buy_cool_min', 240) * 60  # one buy-side signal per coin per 4 hours: they are weak signals
+    bcool = fc.get('buy_cool_min', 240) * 60  # each buy-side signal at most once per coin per 4 hours: they are weak signals
+    if 'buy_t' in fs: fs.setdefault('bounce_t', fs.pop('buy_t'))  # older state kept one shared clock for both
     mv = (fc.get('min_vol') or {}).get(n, {'CHUMP': 1500, 'JOB': 3000}.get(n, 1500))  # ignore signals on near-empty candles
     m = lambda x: f'${x*SUP[n]/1e6:.2f}M'
     done, cur = c15[:-1], c15[-1]
@@ -397,14 +398,14 @@ def flow_eval(n, c15, p, fs, fc, now):
         quiet = last[4] > last[1] and lc is not last and last[5] <= vf * vmax and last[4] <= lc[3] * 1.10 and vmax >= mv
         va = sum(x[5] for x in done[-5:-1]) / 4 or 1e-9
         bounce = last[4] >= last[1] * 1.02 and last[5] >= bm * va and last[4] <= lc[3] * 1.12 and last[5] >= mv
-        if quiet and now - fs.get('buy_t', 0) >= bcool:
-            fs['buy_t'] = now
+        if quiet and now - fs.get('quiet_t', 0) >= bcool:  # its own clock: a bounce alert must not hold this one back
+            fs['quiet_t'] = now
             out.append(('quiet', f"🟢 {n} QUIET BOTTOM? selling has dropped\n"
                                  f"Low {m(lc[3])} at {ct_hm(lc[0])}, now {m(p)} ({(p/lc[3]-1)*100:+.0f}%)\n"
                                  f"Volume last 15 min ${last[5]:,.0f} (was ${vmax:,.0f})\n"
                                  f"Down {(1-lc[3]/hi12)*100:.0f}% from the 12-hour high. Weak signal: in the test price fell another 10%+ first about half the time. Buy back in pieces."))
-        elif bounce and now - fs.get('buy_t', 0) >= bcool:
-            fs['buy_t'] = now
+        elif bounce and now - fs.get('bounce_t', 0) >= bcool:
+            fs['bounce_t'] = now
             out.append(('bounce', f"⚠️ {n} BOUNCE ON VOLUME: usually not the bottom\n"
                                   f"Up {(last[4]/last[1]-1)*100:.0f}% in 15 min on ${last[5]:,.0f} ({last[5]/va:.1f}x normal). Low {m(lc[3])} at {ct_hm(lc[0])}, now {m(p)}\n"
                                   f"Test: it fell another 10%+ first about {'6' if n == 'JOB' else '5'} times in 10."))
