@@ -15,6 +15,9 @@ Alerts:
                           groups that trade both ways all day are folded into one hourly "JOB bots" line
   - <COIN> STALLING / QUIET BOTTOM? / BOUNCE ON VOLUME   buying or selling pressure changing after a run-up
                           or a drop, from 15-minute candles and the live price (see flow_eval)
+  - <COIN> FAST DROP        price down 8%+ within 15 minutes (see fast_drop); the older, rarer -20%-in-an-hour
+                          alert is kept and takes its place when both would fire
+  - CHUMP BIG SALE          one wallet sold 3,000,000+ CHUMP within 15 minutes (see chump_big_sales)
 
 Every Telegram message starts with the time, then the owner's holdings and market caps, then the alerts.
 
@@ -102,6 +105,79 @@ def chump_sources(w, secs):
         return src
     except Exception:
         return {}
+
+V4_T = '0x8366a39cc670b4001a1121b8f6a443a643e40951'  # Uniswap v4 pool manager (holds the v4 pools' CHUMP)
+
+def chump_big_sales(cfg, st, now, back_cap=11000):
+    """CHUMP sold by one wallet adding up to big_sale.min (default 3,000,000) within big_sale.mins (15), read from the
+    token's public transfer logs into the pools since the last run (at most ~20 minutes back; blocks are ~0.11 s).
+    Returns [{'w', 'amt', 'n', 't', 'held'}], or None when a read failed (the same blocks are read again next run).
+    Wallets in the private config's "mine" list are skipped. State keeps the last block and hashed wallet keys only."""
+    bc = cfg.get('big_sale', {}); thr = bc.get('min', 3e6); win = bc.get('mins', 15) * 60; mtx = bc.get('min_tx', thr / 6)
+    bs = st.setdefault('bs', {})
+    pool = GTP['CHUMP'][1]
+    try:
+        head = int(rh({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_blockNumber', 'params': []})['result'], 16) - 5
+        b = max(bs.get('blk', head - 3300) + 1, head - back_cap)
+        dest = ['0x' + '0' * 24 + a[2:] for a in (pool, V4_T)]
+        txs = {}
+        while b <= head:
+            e = min(b + 4999, head)
+            d = rh({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getLogs', 'params': [{'address': CHUMP_T, 'fromBlock': hex(b), 'toBlock': hex(e),
+                    'topics': [XFER, None, dest]}]})
+            for l in d['result']:
+                txs[l['transactionHash']] = txs.get(l['transactionHash'], 0) + int(l['data'], 16) / 1e18
+            b = e + 1
+        mine = {w.lower() for w in (cfg.get('mine') or {}).get('CHUMP', [])}
+        skip = {pool, V4_T, '0x' + '0' * 40}
+        new = []  # (wallet, time, amount) for each big single sale in the blocks just read
+        for h in sorted((h for h, v in txs.items() if v >= mtx), key=lambda h: -txs[h])[:12]:
+            rc = rh({'jsonrpc': '2.0', 'id': 1, 'method': 'eth_getTransactionReceipt', 'params': [h]})['result']
+            net = {}
+            for l in rc['logs']:
+                if l['address'].lower() == CHUMP_T and l['topics'][0] == XFER and len(l['topics']) == 3:
+                    f, t, v = '0x' + l['topics'][1][26:], '0x' + l['topics'][2][26:], int(l['data'], 16) / 1e18
+                    net[f] = net.get(f, 0) - v; net[t] = net.get(t, 0) + v
+            if not net: continue
+            w = min(net, key=net.get)  # whoever ends the transaction with the most CHUMP gone is the seller
+            if w in skip or w in mine or -net[w] < mtx: continue
+            new.append((w, now - (head - int(rc['blockNumber'], 16)) * 0.11, -net[w]))
+    except Exception:
+        return None
+    key = lambda w: hashlib.sha256(w.encode()).hexdigest()[:12]
+    hist = {k: [x for x in v if now - x[0] <= win] for k, v in (bs.get('w') or {}).items()}
+    for w, t, amt in new:
+        hist.setdefault(key(w), []).append([round(t), round(amt)])
+    out = []
+    for w in {w for w, _, _ in new}:
+        rows = hist.get(key(w), [])
+        if sum(x[1] for x in rows) >= thr:
+            out.append({'w': w, 'amt': sum(x[1] for x in rows), 'n': len(rows), 't': max(x[0] for x in rows),
+                        'held': chump_bals([w]).get(w)})
+            hist[key(w)] = []  # start over, so the next 3M from the same wallet is a new alert
+    bs['blk'] = head; bs['w'] = {k: v for k, v in hist.items() if v}
+    bs['seen'] = len(txs)
+    return out
+
+def fast_drop(n, f5, p, st, dc, now):
+    """Price down fast_drop.pct (default 8%) or more within fast_drop.mins (15): the live price p against the highest
+    open/close of the 5-minute candles in that window and this watcher's own price samples from earlier runs.
+    Returns (pct, ref, ref_time, volume) when it should alert (once per cool_min, or again after another leg down)."""
+    if not p: return None
+    pct, win, cool = dc.get('pct', 0.08), dc.get('mins', 15) * 60, dc.get('cool_min', 60) * 60
+    h = [x for x in st.setdefault('pxh', {}).get(n, []) if now - x[0] <= win + 150]
+    refs = [(x[1], x[0]) for x in h]
+    recent = [c for c in f5 or [] if c[0] >= now - win - 300]
+    refs += [(max(c[1], c[4]), c[0]) for c in recent]
+    h.append([round(now), p]); st['pxh'][n] = h
+    if not refs: return None
+    ref, rt = max(refs)
+    d = p / ref - 1
+    prev = (st.setdefault('fd', {})).get(n)
+    if d <= -pct and (not prev or now - prev[0] >= cool or p <= prev[1] * (1 - pct)):
+        st['fd'][n] = [round(now), p]
+        return d, ref, rt, sum(c[5] for c in recent)
+    return None
 
 def my_holdings(cfg, px, amts=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
@@ -420,14 +496,14 @@ def main():
 
     # 2c. crash check and new 7-day low, per coin, from 5-minute and hourly candles
     cr = cfg.get('crash', {'h1': -0.20, 'h4': -0.30})
-    f5s = {}
+    f5s = {}; crashed = set()
     for n in ('CHUMP', 'JOB'):
         f5 = candles('minute', 5, 220, n)
         f5s[n] = f5
         if f5 and len(f5) >= 49:
             p = f5[-1][4]; d1 = p / f5[-13][4] - 1; d4 = p / f5[-49][4] - 1
             if (d1 <= cr['h1'] or d4 <= cr['h4']) and time.time() - st['crash_t'].get(n, 0) >= 2 * 3600:
-                st['crash_t'][n] = time.time()
+                st['crash_t'][n] = time.time(); crashed.add(n)
                 al.append(f'🚨 {n} FAST DROP: {d1*100:+.0f}% in 1h, {d4*100:+.0f}% in 4h, now ${p*SUP[n]/1e6:.2f}M. '
                           f'Rarer than 99% of hours in its history. Check for a hack, a team-wallet sell or a rug before buying the dip.')
         h1 = candles('hour', 1, 180, n)
@@ -627,6 +703,41 @@ def main():
             except Exception as e:
                 print('flow check failed for', n, type(e).__name__)
         print(json.dumps({'flow_fired': [f'{n}:{k}' for n, k in fired], 'candles15': {n: len(agg15(f5s.get(n))) for n in ('CHUMP', 'JOB')}}))
+
+    # 10. Fast drop (both coins) and one wallet's big CHUMP sale. WATCH_CONFIG "fast_drop" / "big_sale" are optional
+    #     ({"on": false} turns one off); "chump_labels" = {"name": [wallets]} only names a seller's group in the message.
+    dc, bc = cfg.get('fast_drop', {}), cfg.get('big_sale', {}); now = time.time(); urgent = []; drops = {}; dlog = []
+    TEST = {'CHUMP': 'about half the time it fell another 10%+ within 6 hours; about 8 in 10 were back at the pre-drop price within a day.',
+            'JOB': 'about 6 in 10 fell another 10%+ within 6 hours; about 3 in 4 were back at the pre-drop price within a day.'}
+    if dc.get('on', True):
+        for n in ('CHUMP', 'JOB'):
+            try:
+                r = fast_drop(n, f5s.get(n), px.get(n), st, dc, now)
+            except Exception as e:
+                r = None; print('fast-drop check failed for', n, type(e).__name__)
+            if r and n not in crashed: drops[n] = r; dlog.append(n)
+    sales = None
+    if bc.get('on', True):
+        sales = chump_big_sales(cfg, st, now)
+        grp = {w.lower(): g for g, ws in {**(cfg.get('chump_groups') or {}), **(cfg.get('chump_labels') or {})}.items() for w in ws}
+        for s in sales or []:
+            cm = px['CHUMP'] * CHUMP_SUP / 1e6 if px.get('CHUMP') else 0
+            held = ('balance not read' if s['held'] is None else 'it holds nothing now' if s['held'] < 1000
+                    else f"it still holds {s['held']/1e6:.2f}M")
+            d = drops.pop('CHUMP', None)  # one message for the sale and the drop it caused
+            move = (f"CHUMP ${d[1]*CHUMP_SUP/1e6:.2f}M -> ${cm:.2f}M ({d[0]*100:+.0f}% in {dc.get('mins', 15)} min)\nTest: after drops like this, {TEST['CHUMP']}"
+                    if d else f'CHUMP ${cm:.2f}M now')
+            urgent.append(f"🐋 CHUMP BIG SALE: one wallet sold {s['amt']/1e6:.2f}M (about ${s['amt']*(px.get('CHUMP') or 0):,.0f})"
+                          + (f" in {s['n']} trades" if s['n'] > 1 else '') + '\n'
+                          f"At {ct_hm(s['t'])} · {s['w'][:10]} · {grp[s['w']] + ' group' if s['w'] in grp else 'not in a watched group'} · {held}\n{move}")
+            if ('CHUMP', 'drop') not in fired: fired.append(('CHUMP', 'drop'))
+    for n, (d, ref, rt, vol) in drops.items():
+        urgent.append(f"🔻 {n} FAST DROP: {d*100:+.0f}% in {dc.get('mins', 15)} min\n"
+                      f"${ref*SUP[n]/1e6:.2f}M at {ct_hm(rt)} -> ${px[n]*SUP[n]/1e6:.2f}M now · volume ${vol:,.0f} in that time\n"
+                      f"Test: {TEST[n]}")
+        fired.append((n, 'drop'))
+    al[:0] = urgent  # these go first
+    print(json.dumps({'fast_drop': dlog, 'big_sale': None if sales is None else len(sales), 'pool_txs_read': st.get('bs', {}).get('seen')}))
 
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
