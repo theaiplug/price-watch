@@ -11,7 +11,12 @@ Alerts:
   - JOB PUSH BATCH / TEAM SELLING METER  new wallets buying only; count of listed team wallets selling
   - CHUMP <GROUP> BUY       a wallet in a WATCH_CONFIG "chump_groups" list adds 500,000+ CHUMP within an hour
   - JOB BOTS SELLING/BUYING  a watched wallet group (WATCH_CONFIG "bots") net-sells or net-buys past its line
-                          in the last ~15 minutes of public trades (30-minute cooldown per group and side)
+                          in the last ~15 minutes of public trades (30-minute cooldown per group and side);
+                          groups that trade both ways all day are folded into one hourly "JOB bots" line
+  - <COIN> STALLING / QUIET BOTTOM? / BOUNCE ON VOLUME   buying or selling pressure changing after a run-up
+                          or a drop, from 15-minute candles and the live price (see flow_eval)
+
+Every Telegram message starts with the time, then the owner's holdings and market caps, then the alerts.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
 this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
@@ -172,9 +177,11 @@ def plan_lines(cfg, st, px, amts):
         if rows: out.append('\n'.join(rows))
     return ('📋 Your levels\n' + '\n'.join(out)) if out else None
 
-def send(lines, private=None):
+def send(lines, private=None, top=None):
+    """lines[0] is the time line. `top` (the owner's holdings) goes right under it, before the alerts;
+    `private` goes at the end. Both are private: they are sent to Telegram only and never printed."""
     public_text = '\n\n'.join(lines)
-    text = public_text + ('\n\n' + private if private else '')
+    text = '\n\n'.join(lines[:1] + ([top] if top else []) + lines[1:] + ([private] if private else []))
     if os.environ.get('DRY_RUN'):
         print(public_text); return
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
@@ -237,6 +244,110 @@ def ct_now():
     off = 5 if start <= cur < end else 6
     t = time.gmtime(time.time() - off * 3600)
     return time.strftime('%a %b %d, %I:%M %p', t).replace(' 0', ' ') + (' CDT' if off == 5 else ' CT')
+
+def ct_hm(ts):
+    """Clock time in Central for a unix time, e.g. '7:35 AM' (same daylight-saving rule as ct_now)."""
+    off = 5 if ct_now().endswith('CDT') else 6
+    return time.strftime('%I:%M %p', time.gmtime(ts - off * 3600)).lstrip('0')
+
+def agg15(c5):
+    """5-minute candles -> 15-minute candles [t, o, h, l, c, v] (the last one may still be open)."""
+    out = {}
+    for t, o, h, l, c, v in c5 or []:
+        k = int(t // 900 * 900); x = out.get(k)
+        if x is None: out[k] = [k, o, h, l, c, v]
+        else: x[2] = max(x[2], h); x[3] = min(x[3], l); x[4] = c; x[5] += v
+    return [out[k] for k in sorted(out)]
+
+def flow_eval(n, c15, p, fs, fc, now):
+    """Buying/selling-pressure signals for coin n from 15-minute candles (last one still open) and the live price p.
+    fs = this coin's saved signal state (changed in place); fc = WATCH_CONFIG "flow" settings (all optional).
+    Returns [(kind, text)] with kind in 'sell' | 'quiet' | 'bounce'. Public market data only.
+      STALLING        after a run of stretch+ (20%) off the 6-hour low: the first finished red 15 minutes on volume
+                      <= vfrac (50%) of the biggest of the three before it, or the live price turn (5%) under the high
+      QUIET BOTTOM    after a drop of drop+ (20%) off the 12-hour high: a finished green 15 minutes, no new low,
+                      on volume <= vfrac of the biggest of the three before it
+      BOUNCE ON VOLUME  same drop, a finished candle up 2%+ on bounce_mult+ (1.5x) the average of the four before it
+    Thresholds come from a 52-day test on 15-minute candles. Cooldowns: cool_min (120) for STALLING, buy_cool_min
+    (240) shared by the two buy-side signals; min_vol skips signals built on near-empty candles."""
+    out = []
+    if not c15 or len(c15) < 30 or not p: return out
+    X, vf, tn, near = fc.get('stretch', 0.20), fc.get('vfrac', 0.5), fc.get('turn', 0.05), fc.get('near', 0.12)
+    D, bm, cool = fc.get('drop', 0.20), fc.get('bounce_mult', 1.5), fc.get('cool_min', 120) * 60
+    bcool = fc.get('buy_cool_min', 240) * 60  # one buy-side signal per coin per 4 hours: they are weak signals
+    mv = (fc.get('min_vol') or {}).get(n, {'CHUMP': 1500, 'JOB': 3000}.get(n, 1500))  # ignore signals on near-empty candles
+    m = lambda x: f'${x*SUP[n]/1e6:.2f}M'
+    done, cur = c15[:-1], c15[-1]
+    last = done[-1]; vmax = max(x[5] for x in done[-4:-1]) or 1e-9
+
+    # sell side: stall on the finished candle (as tested), or the live price turning under the spike high
+    def spike(seq):
+        hc = max(seq, key=lambda x: x[2]); i = c15.index(hc)
+        return hc, min(x[3] for x in c15[max(0, i - 24):i + 1])
+    hc, lo = spike(done[-4:])
+    stall = (hc[2] >= lo * (1 + X) and last[4] < last[1] and last[5] <= vf * vmax and last[4] >= hc[2] * (1 - near))
+    hl, lol = spike(done[-6:] + [cur]); hil = max(hl[2], p)
+    turn = hil >= lol * (1 + X) and hil * (1 - near) <= p <= hil * (1 - tn)
+    if stall or turn:
+        hi, hc_, lo_ = (hc[2], hc, lo) if stall else (hil, hl, lol)
+        prev = fs.get('sell')
+        pk = max(x[5] for x in done[-4:] + [cur])
+        if pk >= mv and (not prev or hi > prev[0] * 1.02 or now - prev[1] >= cool):
+            fs['sell'] = [hi, now]
+            vol = (f"Volume last 15 min ${last[5]:,.0f} (peak ${pk:,.0f})" if stall else
+                   f"Volume this 15 min ${cur[5]:,.0f} so far (peak ${pk:,.0f})")
+            out.append(('sell', f"🔻 {n} STALLING: buying has dropped\n"
+                                f"High {m(hi)} at {ct_hm(hc_[0])}, now {m(p)} ({(p/hi-1)*100:+.0f}%)\n"
+                                f"{vol}\n"
+                                f"Up {(hi/lo_-1)*100:.0f}% off the 6-hour low. Test: about 8 in 10 could be bought back 10%+ lower within a day."))
+
+    # buy side: quiet bottom (selling dried up) and bounce on volume (usually not the bottom)
+    lc = min(done[-4:], key=lambda x: x[3]); i = c15.index(lc)
+    hi12 = max(x[2] for x in c15[max(0, i - 48):i + 1])
+    if lc[3] <= hi12 * (1 - D) and now - (fs.get('sell') or [0, 0])[1] >= 45 * 60:  # not right after a stall alert
+        quiet = last[4] > last[1] and lc is not last and last[5] <= vf * vmax and last[4] <= lc[3] * 1.10 and vmax >= mv
+        va = sum(x[5] for x in done[-5:-1]) / 4 or 1e-9
+        bounce = last[4] >= last[1] * 1.02 and last[5] >= bm * va and last[4] <= lc[3] * 1.12 and last[5] >= mv
+        if quiet and now - fs.get('buy_t', 0) >= bcool:
+            fs['buy_t'] = now
+            out.append(('quiet', f"🟢 {n} QUIET BOTTOM? selling has dropped\n"
+                                 f"Low {m(lc[3])} at {ct_hm(lc[0])}, now {m(p)} ({(p/lc[3]-1)*100:+.0f}%)\n"
+                                 f"Volume last 15 min ${last[5]:,.0f} (was ${vmax:,.0f})\n"
+                                 f"Down {(1-lc[3]/hi12)*100:.0f}% from the 12-hour high. Weak signal: in the test price fell another 10%+ first about half the time. Buy back in pieces."))
+        elif bounce and now - fs.get('buy_t', 0) >= bcool:
+            fs['buy_t'] = now
+            out.append(('bounce', f"⚠️ {n} BOUNCE ON VOLUME: usually not the bottom\n"
+                                  f"Up {(last[4]/last[1]-1)*100:.0f}% in 15 min on ${last[5]:,.0f} ({last[5]/va:.1f}x normal). Low {m(lc[3])} at {ct_hm(lc[0])}, now {m(p)}\n"
+                                  f"Test: it fell another 10%+ first about {'6' if n == 'JOB' else '5'} times in 10."))
+    return out
+
+def slice_note(cfg, st, px, amts, n, kind):
+    """One private line under a signal: what a slice means in coins and dollars (sell), or where price sits against
+    the owner's own sale (buy side). Built from the live totals; never logged."""
+    sl, have, p = (cfg.get('slices') or {}).get(n), amts.get(n), px.get(n)
+    if not sl or not have or not p: return None
+    q = lambda x: f'{x/1e6:.2f}M' if x >= 1e6 else f'{x/1e3:.0f}K'
+    sells = (cfg.get('sells') or {}).get(n, [])
+    hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
+    gone = sum(sl[i] for i in hit if i not in rb and i < len(sl))
+    if gone >= 0.95: return None
+    base = have / (1 - gone)
+    if kind == 'sell':
+        nxt = [i for i in range(len(sl)) if i not in hit]
+        if not nxt: return None
+        c = sl[nxt[0]] * base
+        tail = (f' Next sell level ${sells[nxt[0]]*SUP[n]/1e6:.2f}M is {(sells[nxt[0]]/p-1)*100:.0f}% away.'
+                if nxt[0] < len(sells) and sells[nxt[0]] > p else '')
+        return f'👉 One {n} slice = {q(c)} ≈ ${c*p:,.0f} here.{tail}'
+    out = []
+    for i in sorted(hit):
+        if i in rb or i >= len(sl): continue
+        spx = ((cfg.get('sold_px') or {}).get(n) or {}).get(str(i)) or (sells[i] if i < len(sells) else None)
+        if not spx: continue
+        d = (1 - p / spx) * 100
+        out.append(f'👉 Your {n} slice sold at ${spx*SUP[n]/1e6:.2f}M: price is {abs(d):.0f}% {"under" if d >= 0 else "over"} it'
+                   + ('.' if d >= 8 else ' (the test bought back at 8%+ under).'))
+    return '\n'.join(out) or None
 
 def main():
     if not os.environ.get('WATCH_CONFIG'):
@@ -309,8 +420,10 @@ def main():
 
     # 2c. crash check and new 7-day low, per coin, from 5-minute and hourly candles
     cr = cfg.get('crash', {'h1': -0.20, 'h4': -0.30})
+    f5s = {}
     for n in ('CHUMP', 'JOB'):
-        f5 = candles('minute', 5, 60, n)
+        f5 = candles('minute', 5, 220, n)
+        f5s[n] = f5
         if f5 and len(f5) >= 49:
             p = f5[-1][4]; d1 = p / f5[-13][4] - 1; d4 = p / f5[-49][4] - 1
             if (d1 <= cr['h1'] or d4 <= cr['h4']) and time.time() - st['crash_t'].get(n, 0) >= 2 * 3600:
@@ -408,7 +521,22 @@ def main():
                         n_ += amt if buy else -amt; usd += float(a['volume_in_usd']) * (1 if buy else -1); k += 1
                 flows[g] = (n_, usd, k)
             label = {'outside': 'OUTSIDE BOTS', 'team': 'TEAM BOTS'}
+            # Groups that trade both ways all day go into ONE hourly line instead of an alert each time
+            # (WATCH_CONFIG "digest": {"groups": [...], "min": 1000000}); the other groups still alert at once.
+            dg = cfg.get('digest', {}); dgroups = set(dg.get('groups', ['outside', 'bounce bots', 'holder wallets']))
+            ds = st.setdefault('dig', {'t0': time.time(), 'last': 0, 'sum': {}})
+            if time.time() - ds['last'] >= mins * 60 - 60:  # one sample per window, so windows do not overlap
+                ds['last'] = time.time()
+                for g, v in flows.items():
+                    if g in dgroups: ds['sum'][g] = ds['sum'].get(g, 0) + v[0]
+            if time.time() - ds['t0'] >= 3600:
+                if any(abs(v) >= dg.get('min', 1000000) for v in ds['sum'].values()):
+                    jm = px['JOB'] * JOB_SUP / 1e6 if px['JOB'] else 0
+                    al.append('🤖 JOB bots, last hour: ' + ' · '.join(f"{label.get(g, g).lower()} {v/1e6:+.2f}M" for g, v in ds['sum'].items())
+                              + f'. JOB ${jm:.2f}M.')
+                st['dig'] = {'t0': time.time(), 'last': ds['last'], 'sum': {}}
             for g, (n_, usd, k) in flows.items():
+                if g in dgroups: continue
                 th = ba.get(g, 500000)
                 side = 'sell' if n_ <= -th else ('buy' if n_ >= th else None)
                 if side and time.time() - st['bot_t'].get(f'{g}:{side}', 0) >= 30 * 60:
@@ -449,6 +577,7 @@ def main():
                 sellers = [(w, x) for w, x in per.items() if w in meter and x[0] < 0]
                 n = len(sellers); sold = -sum(x[0] for _, x in sellers)
                 tier = next((t for t in (20, 12, 5) if n >= t), 0)
+                if sold < cfg.get('meter_min', 300000): tier = 0  # many wallets selling dust is not a signal
                 if tier and (tier > st.get('meter_tier', 0) or time.time() - st['bot_t'].get('meter', 0) >= 60 * 60):
                     st['bot_t']['meter'] = time.time()
                     al.append(f"📉 JOB TEAM SELLING METER: {n} team wallets net sold {sold/1e6:.2f}M JOB in the last "
@@ -486,6 +615,19 @@ def main():
             h.append([round(now), round(b)]); hist[k] = h
         print(json.dumps({'chump_groups_read': len(bal), 'of': len(grp_of), 'buy_alerts': n_al}))
 
+    # 9. Buying/selling-pressure signals per coin (WATCH_CONFIG "flow", all optional; {"on": false} turns them off)
+    fc = cfg.get('flow', {}); fired = []
+    if fc.get('on', True):
+        for n in ('CHUMP', 'JOB'):
+            c15 = agg15(f5s.get(n))
+            p = px.get(n) or (c15[-1][4] if c15 else None)
+            try:
+                for kind, text in flow_eval(n, c15, p, st.setdefault('flow', {}).setdefault(n, {}), fc, time.time()):
+                    al.append(text); fired.append((n, kind))
+            except Exception as e:
+                print('flow check failed for', n, type(e).__name__)
+        print(json.dumps({'flow_fired': [f'{n}:{k}' for n, k in fired], 'candles15': {n: len(agg15(f5s.get(n))) for n in ('CHUMP', 'JOB')}}))
+
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
@@ -497,15 +639,30 @@ def main():
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
-    if hold and plan: hold = hold + '\n\n' + plan
+    # Layout: time, holdings and market caps first, then the alerts, then any private notes. The full level list
+    # is added only when it is asked for, once a day, or when a level is within 10% (it rarely changes).
+    notes = [x for x in (slice_note(cfg, st, px, amts, n, k) for n, k in fired) if x] if hold else []
+    near = False
+    for n in ('CHUMP', 'JOB'):
+        if not px.get(n): continue
+        s, r = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
+        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
+        near = near or any(abs(s[i] / px[n] - 1) <= 0.10 for i in range(len(s)) if i not in hit)
+        near = near or any(abs(r[i] / px[n] - 1) <= 0.10 for i in range(len(r)) if i in hit and i not in rb)
+    day = ct_now()[:10]
+    daily = bool(al and plan and st.get('plan_day') != day)
+    if daily:
+        st['plan_day'] = day; json.dump(st, open(SF, 'w'))
+    tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
     if al:
-        send([f'🕐 {ct_now()}'] + al, hold)
+        send([f'🕐 {ct_now()}'] + al, tail, hold)
     if asked:
-        send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
+        send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], plan,
+             hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
     elif other:
         send([f'🕐 {ct_now()}', 'Send "holdings" and I will reply with your CHUMP and JOB totals, their value, and where each coin sits against your levels. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
-        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"], hold)
+        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"], None, hold)
 
 if __name__ == '__main__':
     main()
