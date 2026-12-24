@@ -830,6 +830,10 @@ def sig4(x):
     """A small number with four meaningful digits and no exponent, e.g. 0.00001672."""
     return f'{x:.{max(0, 3 - int(math.floor(math.log10(abs(x)))))}f}' if x else '0'
 
+def p5(x):
+    """A dollar price with five meaningful digits and no exponent, the form a limit-order box takes, e.g. 0.0012345."""
+    return f'{x:.{max(2, 4 - int(math.floor(math.log10(abs(x)))))}f}' if x else '0'
+
 def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx, dump=None, go=None,
                 cmds=None, cash=None):
     """Private notes for two JOB trading wallets: on a JOB STALLING alert, which wallet sells; once a sale is seen,
@@ -899,7 +903,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                                    else ('W' if first else 'w') + f'allet {k+1} ({tag(k)})')
     cap = lambda sol_px: f'${sol_px*usd*JOB_SUP/1e6:.3f}M' if usd else f'{sig4(sol_px)} SOL a coin'
     level = lambda r: r['sp'] / (1 - cost) * (1 - back)   # 8% under the market price at the sale
-    lvu = lambda r: r['spu'] / (1 - cost) * (1 - back)    # the same in dollars a coin, for a sale paid in USDC/USDT
+    gross = lambda r: r['spu'] / (1 - (0 if r.get('lim') else cost))   # market price at a dollar sale (a filled limit order was paid at its own price)
+    lvu = lambda r: gross(r) * (1 - back)                 # the same in dollars a coin, for a sale paid in USDC/USDT
     mcu = lambda x: f'${x*JOB_SUP/1e6:.3f}M'
     lcap = lambda r: mcu(lvu(r)) if r.get('spu') else cap(level(r))
     fm = lambda mc: f'${mc/1e6:.3f}M'   # a market cap
@@ -957,7 +962,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             elif r.get('sp'):   # one number to type: the market cap to buy back at (in dollars)
                 lu = lvu(r) if r.get('spu') else (level(r) * usd if usd else None)
                 paid = 'USDC' if r.get('spu') else 'money' if r.get('est') else 'SOL'
-                num = (f"Market cap: ⟦{round(lu*JOB_SUP, -3):.0f}⟧ (tap to copy)\n" if lu else
+                num = (f"Price: ⟦{p5(lu)}⟧ (tap to copy)\nMarket cap: ⟦{round(lu*JOB_SUP, -3):.0f}⟧ (tap to copy)\n" if lu else
                        f"Price: ⟦{sig4(level(r))}⟧ SOL per JOB (tap to copy)\n")
                 msgs.append('🟢 PLACE YOUR BUY-BACK\n'
                             f"Wallet: {name(k)}\n"
@@ -982,11 +987,12 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             x = tx(r['sig'], ws[k]) if left and left >= 1 and r.get('sig') else None
             q = (x[0] - x[1]) if x else 0
             if q > 0 and px.get('JOB') and usd and left >= 0.6 * q * px['JOB']:   # the dollars for (nearly) all of it are in
-                r.pop('rest'); r.update(sp=left / usd / q, spu=left / q, t=round(now))
+                r.pop('rest'); r.update(sp=left / usd / q, spu=left / q, t=round(now), lim=1)
                 msgs.append('🟢 YOUR SELL ORDER FILLED: PLACE YOUR BUY-BACK\n'
                             f"Wallet: {name(k)}\n"
-                            f"Sold at about {mcu(r['spu'] / (1 - cost))}.\n"
+                            f"Sold at about {mcu(gross(r))}.\n"
                             "Limit buy JOB with all the USDC from your sale.\n"
+                            f"Price: ⟦{p5(lvu(r))}⟧ (tap to copy)\n"
                             f"Market cap: ⟦{round(lvu(r)*JOB_SUP, -3):.0f}⟧ (tap to copy)\n"
                             "Then leave it. If JOB runs, do not chase.")
         elif b[k] >= DUST and r.get('out'):
@@ -1123,7 +1129,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                         "Why: JOB ran up and is stalling.")
     st['tw'] = seal(s, key)
     # The plan for the pair, in one place: where each wallet stands and what it does next. It goes under every card.
-    sold_at = lambda r: mcu(r['spu'] / (1 - cost)) if r.get('spu') else cap(r['sp'] / (1 - cost))
+    sold_at = lambda r: mcu(gross(r)) if r.get('spu') else cap(r['sp'] / (1 - cost))
     outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
     parts = []; TW_LV.clear()
     for k in (0, 1):
@@ -1167,6 +1173,90 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             'One at a time: the wallet that sold waits for its buy-back; the other sells only higher, on a 🔴 card.' if outs else
             'Next: a 🔴 SELL NOW card names ONE wallet. The other sells only if JOB goes higher after that.')
     return msgs, '📋 YOUR TWO TRADING WALLETS\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
+
+# ---- Order keeper: the price a resting sell order should stand at ---------------------------------------------------
+def order_cmd(text):
+    """A message to the bot about a resting sell order: "sell order <wallet name> <percent>" = that wallet's sell order
+    stands <percent> above JOB's 6-hour low ("at <price>" after it = the price the order holds now); "sell orders"
+    lists them; "sell orders off" forgets them all ("sell order <wallet name> off" one).
+    Returns None (not such a message), {'list': True}, {'off': True, 'who': text} or {'who': text, 'pct': 0.12, 'p': price|None}."""
+    t = text.strip().lower().lstrip('/').split('@')[0]
+    m = re.match(r'sell orders?\b(.*)$', t, re.S)
+    if not m: return None
+    rest = m.group(1).strip()
+    if rest in ('', 'list', 'show'): return {'list': True}
+    if re.search(r'\b(off|clear|none|remove|stop)\b', rest):
+        return {'off': True, 'who': re.sub(r'\b(off|clear|none|remove|stop)\b', ' ', rest).strip()}
+    price = None
+    ma = re.search(r'\bat\s+\$?(\d*\.\d+)\s*$', rest)
+    if ma: price = float(ma.group(1)); rest = rest[:ma.start()].strip()
+    mp = re.search(r'(\d+(?:\.\d+)?)\s*%?\s*$', rest)
+    if not mp or not 1 <= float(mp.group(1)) <= 60: return {'bad': True}
+    return {'who': rest[:mp.start()].strip(), 'pct': float(mp.group(1)) / 100, 'p': price}
+
+def order_keeper(cfg, st, px, f5, cmds, now):
+    """Keeps a resting sell order's price current. Each trading wallet can have a rule "its sell order stands N% above
+    JOB's 6-hour low" (set with order_cmd; kept sealed, like the tracker's notes). While the tracker reads that wallet
+    as a RESTING SELL ORDER, this works out the price the rule gives now (5-minute candle lows of the last 6 hours)
+    and, when it differs from the price last given by "trade": {"keeper": {"move": 0.01}} (1%) or more and no card went
+    out for that wallet in the last "gap_min" (30) minutes, sends one card with the new price to type.
+    Returns (private messages, what the owner's message did or None, how many wallets have a rule)."""
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
+    if len(ws) < 2: return [], None, 0
+    kc = tc.get('keeper') or {}; move, gap = kc.get('move', 0.01), kc.get('gap_min', 30) * 60
+    key = _tw_key(cfg); o = unseal(st.get('ok') or '', key) or {'v': 1, 'w': {}}
+    tw = (unseal(st.get('tw') or '', key) or {}).get('w') or {}
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    tag = lambda k: f'{ws[k][:4]}…{ws[k][-4:]}'
+    name = lambda k: f'{names[k]} ({tag(k)})' if len(names) == 2 and names[k] else f'Wallet {k+1} ({tag(k)})'
+    mcap = lambda p: f'${p*JOB_SUP/1e6:.3f}M'
+    def who(text):   # which of the two wallets a message names: its label, "1"/"2", or the start of its address
+        t = text.strip().lower()
+        hit = [k for k in (0, 1) if (len(names) == 2 and names[k] and names[k].lower() == t) or t in (str(k + 1), f'wallet {k+1}') or (len(t) >= 4 and ws[k].lower().startswith(t))]
+        return hit[0] if len(hit) == 1 else None
+    six = [x[3] for x in (f5 or []) if x[0] >= now - 6 * 3600 and x[3]]
+    lo = min(six) if len(six) >= 60 else None
+    msgs, did = [], None
+    show = lambda: '\n'.join(f"• {name(int(k))}: {r['pct']*100:g}% above the 6-hour low" + (f", price ⟦{p5(r['p'])}⟧ ({mcap(r['p'])})" if r.get('p') else '')
+                             for k, r in sorted(o['w'].items())) or 'none'
+    for c in [x for x in (order_cmd(t) for t in (cmds or [])) if x]:
+        if c.get('list'):
+            did = 'list'; msgs.append('✏️ YOUR SELL ORDER RULES\n' + show())
+        elif c.get('off'):
+            k = who(c['who']) if c['who'] else None
+            if c['who'] and k is None: did = 'not set'; msgs.append("⚪ SELL ORDER RULE NOT CHANGED: I could not tell which wallet"); continue
+            for j in ([str(k)] if k is not None else list(o['w'])): o['w'].pop(j, None)
+            did = 'off'; msgs.append('✅ SELL ORDER RULES ' + ('REMOVED' if k is not None else 'CLEARED') + '\nNow:\n' + show())
+        elif c.get('bad') or who(c['who']) is None:
+            did = 'not set'
+            msgs.append("⚪ SELL ORDER RULE NOT SET: I could not read it\n"
+                        "Send it like this: ⟦sell order wallet 1 12⟧ (12% above the 6-hour low).")
+        else:
+            k = who(c['who']); p = c.get('p') or ((1 + c['pct']) * lo if lo else None)
+            o['w'][str(k)] = {'pct': c['pct'], **({'p': p} if p else {})}
+            did = 'set'
+            msgs.append("✅ SELL ORDER RULE SET\n"
+                        f"Wallet: {name(k)}\n"
+                        f"Its sell order stands {c['pct']*100:g}% above JOB's 6-hour low."
+                        + (f" Price now: ⟦{p5(p)}⟧ ({mcap(p)}).\n" if p else '\n')
+                        + f"I send a card when that price moves {move*100:g}% or more.")
+    for k, r in o['w'].items():
+        if not (tw.get(k) or {}).get('rest'):   # no sell order waiting for this wallet: nothing to keep, start fresh next time
+            if did != 'set': r.pop('p', None)
+            r.pop('t', None); continue
+        if not lo: continue
+        num = (1 + r['pct']) * lo
+        if not r.get('p'): r['p'] = num; continue   # first sight of the order: taken as placed at the rule's price
+        if abs(num / r['p'] - 1) >= move and now - r.get('t', 0) >= gap:
+            was = r['p']; r.update(p=num, t=round(now))
+            msgs.append("✏️ EDIT YOUR SELL ORDER\n"
+                        f"Wallet: {name(int(k))}\n"
+                        f"New price: ⟦{p5(num)}⟧ (tap to copy)\n"
+                        f"That is a market cap of {mcap(num)} (it was {mcap(was)}).\n"
+                        f"Why: the 6-hour low moved to {mcap(lo)}, and this order stands {r['pct']*100:g}% above it.\n"
+                        "In Jupiter: Your Limit Orders → Edit → type the price.")
+    st['ok'] = seal(o, key)
+    return msgs, did, len(o['w'])
 
 # ---- Big JOB buyers -----------------------------------------------------------------------------------------------
 def big_feed(min_usd):
@@ -1636,7 +1726,8 @@ def main():
     if extra: reqs = (reqs or []) + extra
     lines_asked = any(lines_cmd(t) for t in reqs or [])
     alert_asked = any(alert_cmd(t) for t in reqs or [])
-    oa_msgs = []
+    order_asked = any(order_cmd(t) for t in reqs or [])
+    oa_msgs = []; ok_msgs = []
     try:   # the owner's own alert lines (private; the log shows only how many there are)
         oa_msgs, oa_did, oa_n = owner_alerts(cfg, st, px, f5s, reqs, now, chk_since)
         print(json.dumps({'owner_alert_lines': oa_n, 'alert_message': oa_did}))
@@ -1665,16 +1756,22 @@ def main():
         print(json.dumps({'trade_tracker': 'off' if tw_read is None else 'on', 'wallets_read': tw_read, 'lines_message': lres if lines_asked else None}))
     except Exception as e:
         print('trade check failed', type(e).__name__)
+    try:   # the price each resting sell order should stand at (private; the log shows only how many rules there are)
+        ok_msgs, ok_did, ok_n = order_keeper(cfg, st, px, f5s.get('JOB'), reqs, now)
+        print(json.dumps({'sell_order_rules': ok_n, 'order_message': ok_did, 'edit_cards': sum(m.startswith('✏️ EDIT') for m in ok_msgs)}))
+    except Exception as e:
+        print('order keeper failed', type(e).__name__)
+        if order_asked: ok_msgs = ["⚪ SELL ORDER RULE NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
 
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
-    other = bool(reqs) and not asked and not lines_asked and not alert_asked
+    other = bool(reqs) and not asked and not lines_asked and not alert_asked and not order_asked
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or oa_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
@@ -1694,8 +1791,8 @@ def main():
     if daily:
         st['plan_day'] = day; json.dump(st, open(SF, 'w'))
     tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
-    if al or tw_msgs or oa_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
-        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + oa_msgs + tw_msgs + ([tw_status] if tw_msgs else []) if x) or None)
+    if al or tw_msgs or oa_msgs or ok_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
+        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + oa_msgs + tw_msgs + ok_msgs + ([tw_status] if tw_msgs else []) if x) or None)
     if asked:
         send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
