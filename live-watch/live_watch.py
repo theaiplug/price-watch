@@ -719,6 +719,11 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     it sold and its lines (or, without lines, its buy-back price) were not reached yet: the dollars then sit in a
     resting order. "lines off" ends that wait. The word "hold" in the message stops sell cards for the other wallet
     meanwhile.
+    A wallet whose JOB left with nothing paid for it (under a quarter of its value in SOL or dollars in that transaction)
+    is read as a RESTING SELL ORDER, not a sale: no buy-back price is guessed. When dollars for most of those coins show
+    up in the wallet, the order has filled and the buy-back card goes out with the real sale price (dollars in the wallet
+    over the coins that left; dollars it already held would overstate it). If the JOB comes back instead, the order ended.
+    While it waits: no sell card for the other wallet, and a GO card says to cancel the order.
     Returns (messages, the plan for the pair, read_ok); the texts are private: Telegram only, never printed. The plan
     (where each wallet stands and what it does next) is sent under every card and on a "holdings" request."""
     tc = cfg.get('trade') or {}
@@ -790,12 +795,22 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             r.clear(); r.update(out=True, t=round(now))
             if mv:
                 sold = mv[1] - mv[2]; r.update(sig=mv[0], t=mv[4] or round(now))
-                if mv[3] > 0.001 and sold > 0: r['sp'] = mv[3] / sold
-                elif len(mv) > 5 and mv[5] > 1 and sold > 0 and usd: r.update(sp=mv[5] / usd / sold, spu=mv[5] / sold)   # paid in USDC/USDT
+                got_usd = mv[5] if len(mv) > 5 else 0
+                val = sold * px['JOB'] if px.get('JOB') and sold > 0 else None   # what those coins are worth now
+                if val and usd and max(mv[3] * usd, got_usd) < 0.25 * val:
+                    r['rest'] = 1   # nothing was paid for them: they sit in a resting sell order (or were moved)
+                elif got_usd > 1 and sold > 0 and usd and got_usd >= mv[3] * usd: r.update(sp=got_usd / usd / sold, spu=got_usd / sold)   # paid in USDC/USDT
+                elif mv[3] > 0.001 and sold > 0: r['sp'] = mv[3] / sold
                 elif f5 and usd:   # no SOL came back in that transaction: use the market price at that time
                     c = [x for x in f5 if x[0] <= r['t']]
                     if c: r.update(sp=c[-1][4] * (1 - cost) / usd, est=True)
-            if r.get('sp'):   # one number to type: the market cap to buy back at (in dollars)
+            if r.get('rest'):
+                msgs.append("🟡 RESTING SELL ORDER\n"
+                            f"Wallet: {name(k)}\n"
+                            "Its JOB left the wallet and nothing was paid for it yet, so I read it as a resting sell order.\n"
+                            "Nothing to do. I will send the buy-back number when it sells.\n"
+                            "If a 🟢 GO card comes first: cancel the order.")
+            elif r.get('sp'):   # one number to type: the market cap to buy back at (in dollars)
                 lu = lvu(r) if r.get('spu') else (level(r) * usd if usd else None)
                 paid = 'USDC' if r.get('spu') else 'money' if r.get('est') else 'SOL'
                 num = (f"Market cap: ⟦{round(lu*JOB_SUP, -3):.0f}⟧ (tap to copy)\n" if lu else
@@ -808,6 +823,28 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             else:
                 msgs.append(f"⚪ CHECK: {name(k)} no longer holds JOB\n"
                             "I could not read a sale price, so I have no buy-back price for it.")
+        elif b[k] >= DUST and r.get('out') and r.get('rest'):
+            x = tx(r['sig'], ws[k]) if r.get('sig') else ()
+            if x is None: continue   # chain not read: decide next run
+            if x and x[0] >= DUST and abs(b[k] / x[0] - 1) > 0.01:   # a different coin count: it sold and bought back between two runs
+                q = lambda v: f'{v/1e6:.3f}M'
+                msgs.append(f"✅ DONE: {name(k)} is back in JOB\nThis trip: {(b[k]/x[0]-1)*100:+.1f}% coins ({q(x[0])} → {q(b[k])})\nNothing to do now.")
+            else:
+                msgs.append(f"✅ SELL ORDER ENDED: {name(k)} holds its JOB again\n"
+                            "The resting sell was cancelled or ran out without selling. Nothing to do now.")
+            r.clear()
+        elif r.get('out') and r.get('rest'):   # still empty: has the resting sell paid out?
+            left = cash(ws[k])
+            x = tx(r['sig'], ws[k]) if left and left >= 1 and r.get('sig') else None
+            q = (x[0] - x[1]) if x else 0
+            if q > 0 and px.get('JOB') and usd and left >= 0.6 * q * px['JOB']:   # the dollars for (nearly) all of it are in
+                r.pop('rest'); r.update(sp=left / usd / q, spu=left / q, t=round(now))
+                msgs.append('🟢 YOUR SELL ORDER FILLED: PLACE YOUR BUY-BACK\n'
+                            f"Wallet: {name(k)}\n"
+                            f"Sold at about {mcu(r['spu'] / (1 - cost))}.\n"
+                            "Limit buy JOB with all the USDC from your sale.\n"
+                            f"Market cap: ⟦{round(lvu(r)*JOB_SUP, -3):.0f}⟧ (tap to copy)\n"
+                            "Then leave it. If JOB runs, do not chase.")
         elif b[k] >= DUST and r.get('out'):
             ln = r.get('ln') or {}
             left = cash(ws[k]) if r.get('spu') else 0   # sold for USDC/USDT: are dollars from the sale still waiting?
@@ -879,6 +916,12 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                f"Why: {go['n']} wallets are buying JOB and only buying, {go['fresh']} of them newly made. Past runs started this way.")
         for k in outs_now:
             r = s['w'][str(k)]
+            if r.get('rest'):
+                msgs.append("🟢 GO: CANCEL YOUR SELL ORDER\n"
+                            f"Wallet: {name(k)}\n"
+                            "Cancel its resting sell now, so it keeps its JOB for the run.\n"
+                            f"{why}")
+                continue
             paid = 'USDC' if r.get('spu') else 'money' if r.get('est') or not r.get('sp') else 'SOL'
             msgs.append("🟢 GO: BUY BACK NOW\n"
                         f"Wallet: {name(k)}\n"
@@ -896,7 +939,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         dk = 1 if dcf.get('wallet', 1) else 0
         o = s['w'].get(str(1 - dk), {}); why = ''; go = True
         if o.get('out'):   # the other wallet is out: this one sells only above that sale
-            if not o.get('sp') or not pn: why = f"Only if JOB is above the price {name(1 - dk)} sold at.\n"
+            if o.get('rest'): go = False   # one at a time: its sell order is still waiting
+            elif not o.get('sp') or not pn: why = f"Only if JOB is above the price {name(1 - dk)} sold at.\n"
             elif pn < o['sp'] / (1 - cost): go = False
         if go and not s['w'].get(str(dk), {}).get('out') and dk not in empty and (b[dk] is None or b[dk] >= DUST):
             dcard = dk
@@ -921,7 +965,9 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         if len(ins) == 2: do = (0, '')
         elif len(ins) == 1 and outs:
             o = s['w'][str(outs[0])]
-            if not o.get('sp') or not pn: do = (ins[0], f"Only if JOB is above the price {name(outs[0])} sold at.\n")
+            if o.get('rest'): msgs.append("⚪ NOTHING TO DO on this alert\n"
+                                          f"{name(outs[0], True)} has a resting sell order waiting.")
+            elif not o.get('sp') or not pn: do = (ins[0], f"Only if JOB is above the price {name(outs[0])} sold at.\n")
             elif pn >= o['sp'] / (1 - cost): do = (ins[0], '')
             else: msgs.append("⚪ NOTHING TO DO on this alert\n"
                               f"{name(outs[0], True)} is still waiting to buy back.")
@@ -945,7 +991,10 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         elif r.get('out') and r.get('sp') and not go_on and not ln:
             lv = lvu(r) if r.get('spu') else (level(r) * usd if usd else None)
             if lv: TW_LV[ws[k]] = lv
-        if r.get('out'):
+        if r.get('out') and r.get('rest'):
+            parts.append(f"• {name(k)}: RESTING SELL ORDER. Its JOB sits in the order, so it is not in your coin total. "
+                         + ('GO is on: cancel the order.' if go_on else 'Nothing to do until it sells.'))
+        elif r.get('out'):
             if go_on: what = 'GO is on: buy back at market now.'
             elif ln and ln.get('ch'): what = 'Chase line passed: buy back at market now.'
             elif ln:
@@ -962,10 +1011,13 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             parts.append(f"• {name(k)}: HOLDING. No sell card for it until the other wallet is back in.")
         elif len(outs) == 1:
             o = s['w'][str(outs[0])]
-            parts.append(f"• {name(k)}: HOLDING. Sells next, only if JOB is above " + (f"{sold_at(o)}." if o.get('sp') else 'the other sale.'))
+            parts.append(f"• {name(k)}: HOLDING. " + ("No sell card for it while the other wallet's sell order waits." if o.get('rest') else
+                                                       'Sells next, only if JOB is above ' + (f"{sold_at(o)}." if o.get('sp') else 'the other sale.')))
         else:
             parts.append(f"• {name(k)}: HOLDING.")
+    resting = any(s['w'][str(k)].get('rest') for k in outs)
     todo = (f"GO is on until {ct_day(s['go_t'] + hold_s)}: no sell cards. A wallet that is out buys back at market." if go_on else
+            'One at a time: when the sell order fills, I send its buy-back number. If a 🟢 GO card comes first, cancel the order.' if resting else
             'Nothing to sell. Each one buys back at its own price.' if len(outs) == 2 else
             'One at a time: the wallet that is out buys back first. No sell cards until then.' if held else
             'One at a time: the wallet that sold waits for its buy-back; the other sells only higher, on a 🔴 card.' if outs else
