@@ -1371,6 +1371,7 @@ def main():
     # The line is judged on the LOWEST price since the last check (5-minute candle lows), not only on the price at this
     # moment: a dip that comes and goes between two checks still fires its line.
     t_now = time.time(); since = max(600, min(3 * 3600, t_now - st.get('below_t', t_now) + 300))
+    chk_since = since   # seconds since the last check; kept under its own name because parts further down reuse "since"
     for n, levels in cfg.get('below', {}).items():
         p = px.get(n)
         if p is None: continue
@@ -1637,7 +1638,7 @@ def main():
     alert_asked = any(alert_cmd(t) for t in reqs or [])
     oa_msgs = []
     try:   # the owner's own alert lines (private; the log shows only how many there are)
-        oa_msgs, oa_did, oa_n = owner_alerts(cfg, st, px, f5s, reqs, now, since)
+        oa_msgs, oa_did, oa_n = owner_alerts(cfg, st, px, f5s, reqs, now, chk_since)
         print(json.dumps({'owner_alert_lines': oa_n, 'alert_message': oa_did}))
     except Exception as e:
         print('owner alerts failed', type(e).__name__)
@@ -1652,7 +1653,7 @@ def main():
         tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump, go=go, cmds=reqs)
         if dump_on:   # the sell number reached between two checks (a market fact; sent with the private notes)
             if dump: st.setdefault('touch', {})['t'] = round(now)   # the bounce card covers it
-            tch = None if (dump or go or st['mode'] == 'pump') else touch_eval(f5s.get('JOB'), h1s.get('JOB'), st.setdefault('touch', {}), dump_cfg, now, since)
+            tch = None if (dump or go or st['mode'] == 'pump') else touch_eval(f5s.get('JOB'), h1s.get('JOB'), st.setdefault('touch', {}), dump_cfg, now, chk_since)
             print(json.dumps({'sell_touch': bool(tch)}))
             busy = any((r or {}).get('out') for r in ((unseal(st.get('tw') or '', _tw_key(cfg)) or {}).get('w') or {}).values())
             if tch and not busy and not tw_msgs:   # a wallet that is out, or a card of the tracker, already says what to do
