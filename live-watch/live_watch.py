@@ -35,7 +35,8 @@ owner's money in one line. Team and bot moves wait and go out together, at most 
 "holdings" message to the bot brings the full holdings, the level list and the two-wallet plan.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
-this repo. Coin amounts are never stored in the clear (the last balance reading is kept sealed, as a fall-back).
+this repo. Coin amounts are never stored in the clear (the last balance reading is kept sealed, as a fall-back;
+so is the ledger of coins gained by trading: finished round trips only, see tally).
 State lives in state.json (kept between runs by actions/cache).
 Run with DRY_RUN=1 to print alerts instead of sending them.
 """
@@ -1739,6 +1740,9 @@ def where_card(info, cfg, st, bal, asof=None):
         if other >= 1: by.append(f"• Your other wallets: {_q(other)} JOB free")
         rows += ['📍 By wallet:'] + by
     if info['rest'] >= 1 or info['buy'] >= 1: rows.append('🔒 What is locked in orders is still yours. Your wallet app does not show it.')
+    try: gb = gains_block(cfg, _ledger(st, _tw_key(cfg)), time.time(), how=True)   # coins, apart from the money list
+    except Exception: gb = None
+    if gb: rows += ['', gb]
     return '\n'.join(rows)
 
 def short_cards(now, px, cards, waiting, money):
@@ -1762,6 +1766,123 @@ def short_cards(now, px, cards, waiting, money):
         blocks.append('\n'.join(['✅ NOTHING TO DO' + note[len('nothing'):]] + facts + ([waiting] if waiting else [])))
     return head, short_caps('\n\n'.join(blocks) + (('\n' if len(blocks) == 1 else '\n\n') + money if money else ''))
 
+# ---- Coins gained by trading: finished round trips only ---------------------------------------------------------------
+GAIN_HEAD = '🪙 JOB GAINED BY TRADING (finished round trips, both wallets)'
+
+def _cday(ts):
+    """The Central date of a unix time, like '2026-01-31' (same daylight-saving rule as ct_now)."""
+    off = 5 if ct_now().endswith('CDT') else 6
+    return time.strftime('%Y-%m-%d', time.gmtime(ts - off * 3600))
+
+def _gq(x):
+    """A change in coins the short way, with its sign: +32K, −18K, +1.25M."""
+    return ('+' if x >= 0 else '−') + (_q(abs(x)) if abs(x) >= 1000 else f'{abs(x):.0f}')
+
+def _ledger(st, key):
+    """The coin ledger (kept sealed in the state): open round trips `p` by trading wallet and results by day `d`."""
+    g = unseal(st.get('jg') or '', key) or {'v': 1}
+    g.setdefault('p', {}); g.setdefault('d', {})
+    return g
+
+def tally(g, k, dj, ds, du, trade, have_s, have_u, solusd, now):
+    """One trading wallet's change between two readings (coins, SOL, dollars), written into the coin ledger `g`.
+    A round trip is a sale and the buy-back paid with that sale's own cash. A sale opens one, or adds to the open
+    one. A buy-back counts for the share that the trip's cash paid, so money added from outside buys coins that are
+    not a gain. Cash changed from dollars to SOL or back stays in the trip; cash that leaves the wallet (missing on
+    two readings running, so one odd reading changes nothing) takes its share out of the trip. When the trip's cash
+    is spent, but for a rest under 3% of it, the trip is finished, and its result (coins bought back minus coins
+    sold) is booked on that Central day. Nothing waiting is ever counted.
+    Returns None, ('open', sold, back), ('part', sold, back) or ('done', result, sold, back)."""
+    ks = str(k); p = g['p'].get(ks); res = None
+    if trade and dj < 0:
+        p = g['p'].setdefault(ks, {'j': 0.0, 'y': 0.0, 'u': 0.0, 's': 0.0, 'c': 0.0, 'c0': 0.0})
+        got = max(du, 0.0) + max(ds, 0.0) * solusd                        # c: the trip's cash still in it, c0: all it ever got
+        p['j'] -= dj; p['u'] += max(du, 0.0); p['s'] += max(ds, 0.0); p['c'] += got; p['c0'] = p.get('c0', 0.0) + got
+        if not g.get('since'): g['since'] = _cday(now)
+        return ('open', p['j'], p['y'])
+    if not p: return None
+    if trade:                                                             # a buy
+        us, ss = min(p['u'], max(-du, 0.0)), min(p['s'], max(-ds, 0.0))
+        spent = max(-du, 0.0) + max(-ds, 0.0) * solusd; own = us + ss * solusd
+        if spent > 0 and own > 0:
+            p['y'] += dj * min(1.0, own / spent); p['u'] -= us; p['s'] -= ss; res = ('part', p['j'], p['y'])
+    elif abs(dj) < 1000 and du < -0.5 and ds > 0 and 0.85 <= ds * solusd / -du <= 1.18:    # dollars changed into SOL
+        x = min(p['u'], -du); p['u'] -= x; p['s'] += ds * x / -du
+    elif abs(dj) < 1000 and ds < 0 and du > 0.5 and 0.85 <= du / (-ds * solusd) <= 1.18:   # SOL changed into dollars
+        x = min(p['s'], -ds); p['s'] -= x; p['u'] += du * x / -ds
+    before = p['u'] + p['s'] * solusd; hu, hs = min(p['u'], max(have_u, 0.0)), min(p['s'], max(have_s, 0.0))
+    gone = before - (hu + hs * solusd)
+    if gone > max(1.0, 0.02 * before):                                    # trip cash is not in the wallet
+        p['m'] = p.get('m', 0) + 1
+        if p['m'] >= 2 and p['c'] > 0:                                    # on two readings running: it left, its share is out of the trip
+            p['u'], p['s'], p['m'] = hu, hs, 0
+            p['j'] *= 1 - min(1.0, gone / p['c']); p['c'] = max(p['c'] - gone, 0.0)
+    else: p['m'] = 0
+    if p['u'] + p['s'] * solusd < max(5.0, 0.03 * p.get('c0', p['c'])):   # the trip's cash is spent
+        del g['p'][ks]
+        if p['y'] < 1: return None                                        # nothing was bought back: not a round trip
+        gain = p['y'] - p['j']; d = g['d'].setdefault(_cday(now), [0.0, 0, 0])
+        d[0] += gain; d[1] += 1; d[2] += 1 if gain < 0 else 0
+        return ('done', gain, p['j'], p['y'])
+    return res
+
+def gains_block(cfg, g, now, how=False, waiting=True):
+    """The coin ledger in lines: today, since the start (today included), then each open round trip, which is not
+    counted. None when there is nothing to say. Private text: Telegram only, never printed."""
+    d = g.get('d') or {}; t = d.get(_cday(now)) or [0.0, 0, 0]; pots = g.get('p') or {}
+    tot = [sum(x[0] for x in d.values()), sum(x[1] for x in d.values()), sum(x[2] for x in d.values())]
+    if not tot[1] and not pots: return None
+    def line(x):
+        n, lost = int(x[1]), int(x[2])
+        return f"{_gq(x[0])} JOB ({n} finished" + (f": {n - lost} gained, {lost} lost coins" if lost else '') + ')'
+    rows = [GAIN_HEAD, '• Today: ' + (line(t) if t[1] else 'no round trip finished')]
+    try: tm = time.strptime(g.get('since') or '', '%Y-%m-%d'); lab = f"Since {time.strftime('%b', tm)} {tm.tm_mday}, today included"
+    except Exception: lab = 'Since the start, today included'
+    rows.append(f"• {lab}: " + (line(tot) if tot[1] else 'no round trip finished yet'))
+    names = [str(x) for x in ((cfg.get('trade') or {}).get('names') or [])[:2]]
+    for ks in sorted(pots) if waiting else []:
+        nm = names[int(ks)] if len(names) == 2 and ks in ('0', '1') and names[int(ks)] else f'wallet {int(ks) + 1}'
+        rows.append(f"⏳ Not counted yet: {nm} sold {_q(pots[ks]['j'])} JOB, "
+                    + (f"{_q(pots[ks]['y'])} bought back so far" if pots[ks]['y'] >= 1000 else 'buy-back waiting'))
+    if how: rows.append('How it is counted: JOB bought back minus JOB sold, for each finished round trip. Money you add from outside is not counted.')
+    return '\n'.join(rows)
+
+def wants_gains(text):
+    t = text.strip().lower().lstrip('/').split('@')[0].rstrip('?')
+    return t in ('trips', 'round trips', 'score', 'scorecard') or (t.startswith('gain') and not t.startswith('gains set'))
+
+def gains_set(cfg, st, text):
+    """"gains set since=2026-01-31 day=2026-01-31:41000:2:0 pot0=sold:back:dollars:sol:cash" loads the coin ledger
+    (the start day, a day's result as coins:finished:lost, an open round trip of trading wallet 1 or 2), for trades
+    made before the ledger existed or to put a wrong count right. Returns the reply, or None for any other message."""
+    m = text.strip().lower()
+    if not m.startswith('gains set'): return None
+    key = _tw_key(cfg); g = {'v': 1, 'p': {}, 'd': {}}
+    try:
+        for tok in m.split()[2:]:
+            a, b = tok.split('=', 1)
+            if a == 'since': time.strptime(b, '%Y-%m-%d'); g['since'] = b
+            elif a == 'day':
+                dd, net, n, lost = b.split(':'); time.strptime(dd, '%Y-%m-%d'); g['d'][dd] = [float(net), int(n), int(lost)]
+            elif a in ('pot0', 'pot1'):
+                j, y, u, s, c = (float(x) for x in b.split(':')); g['p'][a[-1]] = {'j': j, 'y': y, 'u': u, 's': s, 'c': c, 'c0': c}
+            else: raise ValueError(a)
+    except Exception:
+        return '⚪ GAINS NOT SET: I could not read that message.'
+    eod = (unseal(st.get('jg') or '', key) or {}).get('eod')
+    if eod: g['eod'] = eod
+    st['jg'] = seal(g, key)
+    return '✅ GAINS SET'
+
+def gains_eod(cfg, st, now):
+    """Once a day, on the first run from 9 PM Central on (trade.gains_hour): the day's coin result, when a round
+    trip finished today or one is open. None otherwise."""
+    key = _tw_key(cfg); g = _ledger(st, key); today = _cday(now)
+    off = 5 if ct_now().endswith('CDT') else 6
+    if time.gmtime(now - off * 3600).tm_hour < (cfg.get('trade') or {}).get('gains_hour', 21) or g.get('eod') == today: return None
+    g['eod'] = today; st['jg'] = seal(g, key)
+    return gains_block(cfg, g, now) if ((g['d'].get(today) or [0, 0])[1] or g['p']) else None
+
 def fills(cfg, st, B, px, f5, now):
     """The owner's own JOB trades since the last run, as [(kind, wallet name, card)], kind 'sold' or 'bought' and
     card = (what happened, what to do, Jupiter boxes). Read from what changed in each trading wallet TOGETHER WITH
@@ -1775,6 +1896,7 @@ def fills(cfg, st, B, px, f5, now):
     solusd = float(pj['priceUsd']) / float(pj['priceNative'])
     key = _tw_key(cfg); o = unseal(st.get('ok') or '', key) or {}; va = o.get('va') or {}
     f = unseal(st.get('fl') or '', key) or {'v': 1, 'w': {}}
+    g = _ledger(st, key)                                      # coins gained by trading (see tally)
     go_t = (unseal(st.get('tw') or '', key) or {}).get('go_t')
     go_on = bool(go_t) and now - go_t < (tc.get('go') or {}).get('hold_h', 24) * 3600
     names = [str(x) for x in (tc.get('names') or [])[:2]]
@@ -1793,13 +1915,19 @@ def fills(cfg, st, B, px, f5, now):
         if not prev: continue
         dj, ds, du = cur['j'] - prev['j'], cur['s'] - prev['s'], cur['u'] - prev['u']
         dm = ds * solusd + du; val = abs(dj) * px['JOB']
-        if val < 10 or not 0.5 * val <= abs(dm) <= 2 * val or (dj > 0) == (dm > 0): continue   # not a trade
+        trade = not (val < 10 or not 0.5 * val <= abs(dm) <= 2 * val or (dj > 0) == (dm > 0))
+        try: tr = tally(g, k, dj, ds, du, trade, cur['s'], cur['u'], solusd, now)
+        except Exception: tr = None
+        if not trade: continue
         pr = abs(dm) / abs(dj)                                # dollars a coin
         in_buy = v['WSOL'] * solusd + v['USD']                # money still waiting inside buy orders
         free_sol = max(w['SOL'] - 0.05, 0.0); free = free_sol * solusd + w['USD']   # money in the wallet, less a little SOL for fees
         if dj < 0:
             what = (f"✅ SOLD: {name(k)} sold {q(-dj)} JOB at about {capk(pr * JOB_SUP)} → {money(max(ds, 0), max(du, 0))}"
                     + (f" ({q(v['JOB'])} JOB still in the sell order)" if v['JOB'] >= 1000 else ''))
+            if tr and tr[0] == 'open':
+                what += (f"\n⏳ Not counted yet: {q(tr[1])} JOB sold in this round trip, "
+                         + (f"{q(tr[2])} bought back so far" if tr[2] >= 1000 else 'buy-back waiting'))
             do, boxes = '', None
             left = v['JOB'] * px['JOB']                       # what still waits in the sell order
             if (v['JOB'] < DUST and free >= 10) or (free >= 50 and free >= left):   # the order is done, or at least half done
@@ -1813,6 +1941,11 @@ def fills(cfg, st, B, px, f5, now):
         else:
             what = (f"✅ BOUGHT: {name(k)} bought {q(dj)} JOB at about {capk(pr * JOB_SUP)} with {money(max(-ds, 0), max(-du, 0))}"
                     + (f" ({money(v['WSOL'], v['USD'])} still in the buy order)" if in_buy >= 10 else ''))
+            if tr and tr[0] == 'part':
+                what += f"\n⏳ Buy-back part done: {q(tr[2])} JOB back of the {q(tr[1])} sold. Counted when it is finished."
+            elif tr and tr[0] == 'done':
+                what += (f"\n🔁 This round trip is finished: {_gq(tr[1])} JOB (sold {q(tr[2])}, got {q(tr[3])} back"
+                         + (', bought back higher than sold' if tr[1] < 0 else '') + ')\n' + (gains_block(cfg, g, now, waiting=False) or ''))
             do, boxes = '', None
             pct = ((o.get('w') or {}).get(str(k)) or {}).get('pct')
             if go_on: do = 'nothing. GO is on: hold your JOB.'
@@ -1825,7 +1958,7 @@ def fills(cfg, st, B, px, f5, now):
                 else:
                     do = f"place a sell order · {nm(k)} · at your sell number"; boxes = jup_boxes('sell', name(k), pay)
             out.append(('bought', name(k), (what, do, boxes)))
-    st['fl'] = seal(f, key)
+    st['fl'] = seal(f, key); st['jg'] = seal(g, key)
     return out
 
 def merge_fills(fl, *lists):
@@ -1838,7 +1971,7 @@ def merge_fills(fl, *lists):
         for msgs in lists:
             for m in [m for m in msgs if m.startswith(DROP[kind]) and nm in m]:
                 trip = next((x for x in m.split('\n') if x.startswith('This trip: ')), '')
-                if trip: what += ' · t' + trip[1:]
+                if trip and '🔁' not in what and '⏳' not in what: what += ' · t' + trip[1:]
                 msgs.remove(m)
         cards.append((what, do, boxes))
     return (cards, *lists)
@@ -2263,12 +2396,20 @@ def main():
         news = digest(cfg, st, chatter, now)
     except Exception:
         news = None; al_now = al
+    gains_did = eod = None
+    try:   # "gains set ..." loads the coin ledger. It comes after this run's own trades were read, so it has the last word.
+        for t in reqs or []: gains_did = gains_set(cfg, st, t) or gains_did
+    except Exception: gains_did = None
+    gains_asked = any(wants_gains(t) for t in reqs or []) or bool(gains_did)
+    try: eod = gains_eod(cfg, st, now)   # the day's coin result, once an evening (private)
+    except Exception: eod = None
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al), 'held_for_digest': len(al) - len(al_now), 'digest': bool(news)}))
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
     where_asked = bool(reqs) and any(wants_where(t) for t in reqs)
-    other = bool(reqs) and not asked and not where_asked and not lines_asked and not alert_asked and not order_asked
+    other = bool(reqs) and not asked and not where_asked and not lines_asked and not alert_asked and not order_asked and not gains_asked
+    print(json.dumps({'gains_message': (gains_did or '')[:1] or None, 'gains_asked': gains_asked, 'gains_evening': bool(eod)}))
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
@@ -2296,8 +2437,13 @@ def main():
     if asked or where_asked:   # what sits where; with "holdings" also the level list and the two-wallet plan
         send([f'🕐 {ct_now()}'] + ([levels_line(cfg, st, px)] if asked else []), ('\n\n'.join(x for x in (tw_status, plan) if x) or None) if asked else None,
              where_card(info, cfg, st, B, B_at) or '👛 Could not read your balances this time. Send "where" again in a few minutes.')
-    elif other:
+    if gains_asked or eod:   # coins gained by trading: on request, and once an evening
+        gb = eod if eod and not gains_asked else (gains_block(cfg, _ledger(st, _tw_key(cfg)), now, how=True)
+                                                  or '🪙 No round trip yet: nothing sold and bought back so far.')
+        send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (gains_did, gb) if x))
+    if other and not (asked or where_asked):
         send([f'🕐 {ct_now()}', 'Send "where" and I will reply with all your money and what sits where (coins, sell orders, buy orders, cash). '
+                                   'Send "gains" for the JOB you gained by trading, today and in total. '
                                    'Send "alert" and a market cap (like alert 2000000) to set your own JOB alert line; "alerts" lists them. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
         tip = (f"Buy-back prices will be tap-to-copy, like this (JOB in SOL now): ⟦{sig4(float(PAIR['JOB']['priceNative']))}⟧"
