@@ -821,8 +821,8 @@ def tok_accounts(owner):
 def balances(cfg, st, owners, now, find=tok_accounts, read=sol_plain):
     """What each owner holds right now, as ({owner: {'JOB': coins, 'USD': USDC + USDT, 'SOL': SOL + wrapped SOL,
     'WSOL': the wrapped part}}, None). The public source refuses many owner look-ups in a row, so the token accounts
-    of each owner are looked up rarely (an owner not known yet, plus the one looked up longest ago, at most every
-    10 minutes) and kept sealed in the state; the amounts are then read with ONE plain request.
+    of each owner are looked up rarely (owners not known yet, three a run, plus the one looked up longest ago, at
+    most every 10 minutes) and kept sealed in the state; the amounts are then read with ONE plain request.
     When that read fails, the last good reading comes back with its time: (reading, time). (None, None) = nothing.
     Private: addresses and amounts are kept only sealed and are never printed."""
     key = _tw_key(cfg); bk = unseal(st.get('ab') or '', key) or {'v': 1}
@@ -831,7 +831,7 @@ def balances(cfg, st, owners, now, find=tok_accounts, read=sol_plain):
     todo = [o for o in owners if o not in bk['a']]
     known = sorted((o for o in owners if o in bk['a']), key=lambda o: bk['d'].get(o, 0))
     if known and now - bk['d'].get(known[0], 0) >= 600: todo.append(known[0])   # new token accounts get found this way
-    for o in todo:
+    for o in todo[:3]:   # a few per run: the source refuses a burst of owner look-ups
         lst = find(o)
         if lst is not None: bk['a'][o] = lst; bk['d'][o] = now
     out = None
@@ -1557,6 +1557,16 @@ def main():
     if cfg.get('pump_mode') is False: st['mode'] = 'default'
     al = []
     px = {n: price(n) for n in ('CHUMP', 'JOB')}
+    # One reading of the owner's wallets and order accounts, taken first in the run, before the other checks have
+    # used up what the public source allows (private: kept only sealed; the log says just whether it worked).
+    B = B_at = None
+    try:
+        va_ = (unseal(st.get('ok') or '', _tw_key(cfg)) or {}).get('va') or {}
+        own_ = list((cfg.get('mine') or {}).get('JOB') or []) + [v for v in va_.values() if v]
+        if own_: B, B_at = balances(cfg, st, own_, time.time())
+    except Exception:
+        B = B_at = None
+    print(json.dumps({'balances': 'none' if B is None else 'last good' if B_at else 'live'}))
 
     # 1. ladder sell levels
     for n in ('CHUMP', 'JOB'):
@@ -1935,16 +1945,8 @@ def main():
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
     need_hold = bool((al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
-    rest_o = []; buy_o = []; B = B_at = None
+    rest_o = []; buy_o = []
     if need_hold:
-        try:   # one reading of all the owner's wallets and order accounts for this message (private)
-            va_ = (unseal(st.get('ok') or '', _tw_key(cfg)) or {}).get('va') or {}
-            own_ = list((cfg.get('mine') or {}).get('JOB') or []) + [v for v in va_.values() if v]
-            if own_:
-                B, B_at = balances(cfg, st, own_, now); json.dump(st, open(SF, 'w'))
-        except Exception:
-            B = B_at = None
-        print(json.dumps({'balances': 'none' if B is None else 'last good' if B_at else 'live'}))
         try: rest_o = resting_orders(cfg, st, bal=(lambda a: (B.get(a) or {}).get('JOB')) if B else job_bal)   # coins inside resting sell orders (private)
         except Exception: rest_o = []
         try: buy_o = buying_orders(cfg, st, B)   # money inside resting buy orders (private)
