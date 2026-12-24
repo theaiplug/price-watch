@@ -1368,7 +1368,7 @@ def order_keeper(cfg, st, px, f5, cmds, now, bal=job_bal, cash=None):
         vj = bal(va[k]) if va.get(k) else None   # JOB inside this wallet's open sell orders (None: account not known, or not read)
         if va.get(k) and vj is None and not t_rest: continue   # not read this time: decide next run
         if vj is not None and vj >= DUST: r['vo'] = 1          # an order is open at the order account
-        if not (t_rest or (vj is not None and vj >= DUST)):    # no sell order waiting for this wallet
+        if not (vj >= DUST if vj is not None else t_rest):     # no sell order waiting for this wallet (the order account, when read, decides)
             if r.pop('vo', None) and r.get('p') and not (tw.get(k) or {}).get('out'):
                 # an order for part of the wallet is gone from the order account: with dollars in the wallet, it filled
                 left = cash(ws[int(k)])
@@ -1535,14 +1535,16 @@ def short_caps(text):
     """$0.917M -> $917K (how the owner reads JOB's market cap)."""
     return re.sub(r'\$0\.(\d{2,3})M\b', lambda m: f"${round(float('0.' + m[1]) * 1000)}K", text)
 
-def jup_boxes(kind, wallet, pay=None, price=None, cap=None):
+def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None):
     """Every box of Jupiter's order form for one step, one a line, typed values tap-to-copy (the form keeps nothing)."""
     rows = [f"🔗 ⟦{JUP}⟧", f"• Wallet: {wallet}"]
     at = f"• Price: {price}" + (f" (market cap {cap})" if cap else '') if price else None
     if kind == 'buy':
         coin = pay if pay in ('SOL', 'USDC', 'USDT') else 'SOL or USDC, whichever the sale paid'
-        rows += [f"• Sell: {coin}, " + ('all but about 0.05 for fees' if coin == 'SOL' else 'all of it'),
+        rows += [f"• Sell: {coin} ⟦{amount}⟧" if amount else f"• Sell: {coin}, " + ('all but about 0.05 for fees' if coin == 'SOL' else 'all of it'),
                  f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', at, '• Expiry: 1W']
+    elif kind == 'sell':
+        rows += ['• Sell: JOB, MAX', f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', at, '• Expiry: 1W']
     elif kind == 'edit':
         rows += ['• Your Limit Orders → Edit', at, '• If Edit is refused (the order is part filled): cancel it and place it again']
     elif kind == 'cancel':
@@ -1631,14 +1633,91 @@ def short_cards(now, px, cards, hint, money):
     head = f"🕐 {ct_hm(now)} CT" + ''.join(f" · {n} {capk(px[n] * SUP[n])}" for n in ('JOB', 'CHUMP') if px.get(n))
     replies, acts, facts, notes = [], [], [], []
     for c in cards:
-        if c.startswith(REPLY): replies.append(c); continue
-        if c.startswith('🗞'): facts.append(c); notes.append(''); continue
-        what, do, boxes = brief(c)
+        if isinstance(c, str) and c.startswith(REPLY): replies.append(c); continue
+        if isinstance(c, str) and c.startswith('🗞'): facts.append(c); notes.append(''); continue
+        what, do, boxes = c if isinstance(c, tuple) else brief(c)
         if do and not do.startswith('nothing'): acts.append('\n'.join(x for x in (what, '👉 DO: ' + do, boxes) if x))
         else: facts.append(what); notes.append(do)
     blocks = replies + acts
     if facts: blocks.append('\n'.join(facts + ([] if acts else ['👉 DO: ' + (next((x for x in notes if x), None) or hint)])))
     return head, short_caps('\n\n'.join(blocks) + (('\n' if len(blocks) == 1 else '\n\n') + money if money else ''))
+
+def fills(cfg, st, B, px, f5, now):
+    """The owner's own JOB trades since the last run, as [(kind, wallet name, card)], kind 'sold' or 'bought' and
+    card = (what happened, what to do, Jupiter boxes). Read from what changed in each trading wallet TOGETHER WITH
+    its order account (see order_cmd) between two readings of balances(): JOB down and money up by about its worth
+    is a sale, the reverse a buy. So a resting order that fills in parts or whole, paid in SOL or in dollars, is
+    seen the run it happens, and so is a swap made by hand. A cancel, a new order or a transfer is not a trade.
+    After a sale the card gives the buy-back price (`back`, 8%, under the sale); after a buy, the wallet's sell number
+    (its rule, see order_keeper). Private: the reading is kept sealed, and nothing here is printed."""
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; pj = PAIR.get('JOB') or {}
+    if len(ws) < 2 or not B or not px.get('JOB') or not pj.get('priceNative'): return []
+    solusd = float(pj['priceUsd']) / float(pj['priceNative'])
+    key = _tw_key(cfg); o = unseal(st.get('ok') or '', key) or {}; va = o.get('va') or {}
+    f = unseal(st.get('fl') or '', key) or {'v': 1, 'w': {}}
+    go_t = (unseal(st.get('tw') or '', key) or {}).get('go_t')
+    go_on = bool(go_t) and now - go_t < (tc.get('go') or {}).get('hold_h', 24) * 3600
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    name = lambda k: f'{names[k]} ({ws[k][:4]}…{ws[k][-4:]})' if len(names) == 2 and names[k] else f'Wallet {k+1} ({ws[k][:4]}…{ws[k][-4:]})'
+    q = lambda x: f'{x/1e6:.2f}M' if x >= 1e6 else f'{x/1e3:.0f}K'
+    money = lambda sol, usd: ' + '.join(x for x in ((f"{sol:.2f} SOL" if sol >= 0.01 else ''), (f"${usd:,.0f}" if usd >= 1 else '')) if x)
+    back = tc.get('back', 0.08)
+    six = [x[3] for x in (f5 or []) if x[0] >= now - 6 * 3600 and x[3]]; lo = min(six) if len(six) >= 60 else None
+    out = []
+    for k in (0, 1):
+        w = B.get(ws[k]); v = B.get(va.get(str(k)) or '') or {'JOB': 0.0, 'USD': 0.0, 'WSOL': 0.0}
+        if not w or (va.get(str(k)) and va[str(k)] not in B): continue
+        cur = {'j': w['JOB'] + v['JOB'], 's': w['SOL'] + v['WSOL'], 'u': w['USD'] + v['USD']}
+        prev = f['w'].get(str(k)); f['w'][str(k)] = cur
+        if not prev: continue
+        dj, ds, du = cur['j'] - prev['j'], cur['s'] - prev['s'], cur['u'] - prev['u']
+        dm = ds * solusd + du; val = abs(dj) * px['JOB']
+        if val < 10 or not 0.5 * val <= abs(dm) <= 2 * val or (dj > 0) == (dm > 0): continue   # not a trade
+        pr = abs(dm) / abs(dj)                                # dollars a coin
+        in_buy = v['WSOL'] * solusd + v['USD']                # money still waiting inside buy orders
+        free_sol = max(w['SOL'] - 0.05, 0.0); free = free_sol * solusd + w['USD']   # money in the wallet, less a little SOL for fees
+        if dj < 0:
+            what = (f"✅ SOLD: {name(k)} sold {q(-dj)} JOB at about {capk(pr * JOB_SUP)} → {money(max(ds, 0), max(du, 0))}"
+                    + (f" ({q(v['JOB'])} JOB still in the sell order)" if v['JOB'] >= 1000 else ''))
+            do, boxes = '', None
+            if free >= 50 or (v['JOB'] < DUST and free >= 10):
+                bp = pr * (1 - back); mark, cap = f"⟦{p5(bp)}⟧", capk(bp * JOB_SUP)
+                sol = free_sol * solusd >= w['USD']
+                do = f"place a buy order with the {money(free_sol if sol else 0, 0 if sol else w['USD'])} in the wallet at {mark} (market cap {cap})"
+                boxes = jup_boxes('buy', name(k), 'SOL' if sol else 'USDC', mark, cap, f"{math.floor(free_sol * 100) / 100:.2f}" if sol else None)
+            out.append(('sold', name(k), (what, do, boxes)))
+        else:
+            what = (f"✅ BOUGHT: {name(k)} bought {q(dj)} JOB at about {capk(pr * JOB_SUP)} with {money(max(-ds, 0), max(-du, 0))}"
+                    + (f" ({money(v['WSOL'], v['USD'])} still in the buy order)" if in_buy >= 10 else ''))
+            do, boxes = '', None
+            pct = ((o.get('w') or {}).get(str(k)) or {}).get('pct')
+            if go_on: do = 'nothing. GO is on: hold your JOB.'
+            elif in_buy < 10 and w['JOB'] >= DUST:
+                pay = 'SOL' if -ds * solusd >= -du else 'USDC'
+                if pct and lo:
+                    sp = (1 + pct) * lo; mark, cap = f"⟦{p5(sp)}⟧", capk(sp * JOB_SUP)
+                    do = f"place your sell order: all its JOB at {mark} (market cap {cap}, {pct*100:g}% above the 6-hour low)"
+                    boxes = jup_boxes('sell', name(k), pay, mark, cap)
+                else:
+                    do = 'place your sell order: all its JOB at your sell number.'; boxes = jup_boxes('sell', name(k), pay)
+            out.append(('bought', name(k), (what, do, boxes)))
+    st['fl'] = seal(f, key)
+    return out
+
+def merge_fills(fl, *lists):
+    """The cards of fills() and the other private cards without saying one thing twice: a sale or a buy that fills()
+    reports replaces the tracker's and the keeper's own card for it (the tracker's "this trip" result is kept).
+    Returns (the fill cards, each other list without the doubles)."""
+    DROP = {'sold': ('🟢 PLACE YOUR BUY-BACK', '🟢 YOUR SELL ORDER FILLED', '⚪ CHECK', '🟡 RESTING SELL ORDER'), 'bought': ('✅ DONE', '✅ PART DONE')}
+    cards = []; lists = [list(x) for x in lists]
+    for kind, nm, (what, do, boxes) in fl:
+        for msgs in lists:
+            for m in [m for m in msgs if m.startswith(DROP[kind]) and nm in m]:
+                trip = next((x for x in m.split('\n') if x.startswith('This trip: ')), '')
+                if trip: what += ' · t' + trip[1:]
+                msgs.remove(m)
+        cards.append((what, do, boxes))
+    return (cards, *lists)
 
 def digest(cfg, st, chatter, now, due=3300, keep=12):
     """Team and bot alerts wait here (sealed) and go out as one card when the oldest has waited `due` seconds.
@@ -2048,6 +2127,12 @@ def main():
         print('order keeper failed', type(e).__name__)
         if order_asked: ok_msgs = ["⚪ SELL ORDER RULE NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
 
+    fl_cards = []
+    try:   # the owner's own trades since the last run (private cards; the log says nothing about them)
+        if B and not B_at:
+            fl_cards, tw_msgs, ok_msgs = merge_fills(fills(cfg, st, B, px, f5s.get('JOB'), now), tw_msgs, ok_msgs)
+    except Exception as e:
+        print('own-trade check failed', type(e).__name__)
     # Team and bot moves wait and go out together, at most once an hour; everything else goes out now.
     chatter = [a for a in al if CHATTER.match(a)]; al_now = [a for a in al if not CHATTER.match(a)]
     try:
@@ -2062,7 +2147,7 @@ def main():
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    need_hold = bool((al_now or news or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
+    need_hold = bool((al_now or news or asked or fl_cards or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
     rest_o = []; buy_o = []
     if need_hold:
         try: rest_o = resting_orders(cfg, st, bal=(lambda a: (B.get(a) or {}).get('JOB')) if B else job_bal)   # coins inside resting sell orders (private)
@@ -2079,7 +2164,7 @@ def main():
     # two-wallet plan come with a "holdings" message.
     money = money_line(info, B_at) if cfg.get('mine') else None
     hint = orders_hint(rest_o, buy_o)
-    for cards in (oa_msgs + al_now + tw_msgs + ok_msgs, [news] if news else []):
+    for cards in (fl_cards + oa_msgs + al_now + tw_msgs + ok_msgs, [news] if news else []):
         if cards:
             head, body = short_cards(now, px, cards, hint, money)
             send([head], None, body)
