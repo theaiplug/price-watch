@@ -487,6 +487,7 @@ def slice_note(cfg, st, px, amts, n, kind):
 SOL_RPC = os.environ.get('SOL_RPC', 'https://api.mainnet-beta.solana.com')
 WSOL = 'So11111111111111111111111111111111111111112'
 DUST = 20000   # a trading wallet "holds JOB" from this many coins up
+STABLE = ('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')   # USDC, USDT
 ACCTS = {}     # wallet -> its JOB token accounts, filled by job_bal (addresses stay in memory)
 
 def sol_rpc(method, params, tries=3):
@@ -507,8 +508,8 @@ def job_bal(w):
     return sum(float(a['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for a in r['value'])
 
 def job_tx(sig, w):
-    """One transaction seen from wallet w: (JOB before, JOB after, SOL gained incl. wrapped SOL, block time).
-    None when it could not be read; () when it failed on chain and so changed nothing."""
+    """One transaction seen from wallet w: (JOB before, JOB after, SOL gained incl. wrapped SOL, block time,
+    dollars gained in USDC/USDT). None when it could not be read; () when it failed on chain and so changed nothing."""
     t, ok = sol_rpc('getTransaction', [sig, {'encoding': 'jsonParsed', 'maxSupportedTransactionVersion': 1, 'commitment': 'confirmed'}])
     if not ok or not t or not t.get('meta'): return None
     if t['meta'].get('err'): return ()
@@ -521,11 +522,12 @@ def job_tx(sig, w):
         i = keys.index(w); sol = (m['postBalances'][i] - m['preBalances'][i]) / 1e9
         if i == 0: sol += m.get('fee', 0) / 1e9   # the network fee the wallet paid is not part of the trade price
     sol += tok('postTokenBalances', WSOL) - tok('preTokenBalances', WSOL)
-    return tok('preTokenBalances', GTP['JOB'][2]), tok('postTokenBalances', GTP['JOB'][2]), sol, t.get('blockTime') or 0
+    stable = sum(tok('postTokenBalances', s) - tok('preTokenBalances', s) for s in STABLE)
+    return tok('preTokenBalances', GTP['JOB'][2]), tok('postTokenBalances', GTP['JOB'][2]), sol, t.get('blockTime') or 0, stable
 
 def last_job_out(w, accts=None, limit=8, budget=40):
     """The newest transaction in which wallet w's JOB went down by DUST or more: (signature, before, after, SOL gained,
-    time). () when none is among its newest transactions; None when the chain could not be read. Looks through the
+    time, dollars gained in USDC/USDT). () when none is among its newest transactions; None when the chain could not be read. Looks through the
     wallet's JOB token accounts when they are known (only its JOB moves show up there), else through the wallet itself."""
     sigs = []
     for a in (accts or [w]):
@@ -567,7 +569,7 @@ def sig4(x):
     """A small number with four meaningful digits and no exponent, e.g. 0.00001672."""
     return f'{x:.{max(0, 3 - int(math.floor(math.log10(abs(x)))))}f}' if x else '0'
 
-def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx, dump=None, flows=None):
+def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx, dump=None):
     """Private notes for two JOB trading wallets: on a JOB STALLING alert, which wallet sells; once a sale is seen,
     the buy-back price (`back` under the market price at the sale); when that price is reached; and when the wallet
     holds JOB again. The second wallet sells only on a later alert at or above the first one's sale while that one is out.
@@ -577,8 +579,10 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     (three or more wallets needed). Optional "trade": {"back": 0.08, "cost": 0.012, "on": false}. What is saved between runs (which wallet is out, its sale price and time) is kept
     sealed with a key made from the private wallet list, so the public cache shows nothing; no coin amount is saved.
     `dump` (from dump_eval: a JOB bounce while the trend is down) adds a sell card for ONE wallet, the second of the
-    pair unless "trade": {"dump": {"wallet": 0}}; it comes first, so a stall alert in the same run adds no second card.
-    "trade": {"dump": {"on": false}} turns it off.
+    pair unless "trade": {"dump": {"wallet": 0}}; it comes first, so a stall alert in the same run adds no second card,
+    and with the other wallet out it is sent only when JOB is above that wallet's sale.
+    "trade": {"dump": {"on": false}} turns it off. A sale paid in USDC/USDT is read in dollars. Every card says what
+    to do, which wallet, and one number: the buy-back level is given as a market cap.
     Returns (messages, status line, read_ok); the texts are private: Telegram only, never printed."""
     tc = cfg.get('trade') or {}
     mine = (cfg.get('mine') or {}).get('JOB') or []
@@ -608,6 +612,9 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                                    else ('W' if first else 'w') + f'allet {k+1} ({tag(k)})')
     cap = lambda sol_px: f'${sol_px*usd*JOB_SUP/1e6:.3f}M' if usd else f'{sig4(sol_px)} SOL a coin'
     level = lambda r: r['sp'] / (1 - cost) * (1 - back)   # 8% under the market price at the sale
+    lvu = lambda r: r['spu'] / (1 - cost) * (1 - back)    # the same in dollars a coin, for a sale paid in USDC/USDT
+    mcu = lambda x: f'${x*JOB_SUP/1e6:.3f}M'
+    lcap = lambda r: mcu(lvu(r)) if r.get('spu') else cap(level(r))
     msgs, empty = [], set()
     for k in (0, 1):
         r = s['w'].setdefault(str(k), {})
@@ -620,20 +627,20 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             if mv:
                 sold = mv[1] - mv[2]; r.update(sig=mv[0], t=mv[4] or round(now))
                 if mv[3] > 0.001 and sold > 0: r['sp'] = mv[3] / sold
+                elif len(mv) > 5 and mv[5] > 1 and sold > 0 and usd: r.update(sp=mv[5] / usd / sold, spu=mv[5] / sold)   # paid in USDC/USDT
                 elif f5 and usd:   # no SOL came back in that transaction: use the market price at that time
                     c = [x for x in f5 if x[0] <= r['t']]
                     if c: r.update(sp=c[-1][4] * (1 - cost) / usd, est=True)
-            if r.get('sp'):
-                lv = level(r); at = f" (market cap about {cap(r['sp']/(1-cost))})" if usd else ''
-                msgs.append('🟢 DO THIS NOW: PLACE THE BUY-BACK ORDER\n'
+            if r.get('sp'):   # one number to type: the market cap to buy back at (in dollars)
+                lu = lvu(r) if r.get('spu') else (level(r) * usd if usd else None)
+                paid = 'USDC' if r.get('spu') else 'money' if r.get('est') else 'SOL'
+                num = (f"Market cap: ⟦{round(lu*JOB_SUP, -3):.0f}⟧ (tap to copy)\n" if lu else
+                       f"Price: ⟦{sig4(level(r))}⟧ SOL per JOB (tap to copy)\n")
+                msgs.append('🟢 PLACE YOUR BUY-BACK\n'
                             f"Wallet: {name(k)}\n"
-                            + (f"JOB left this wallet at {ct_hm(r['t'])}. I could not read a sale price, so this uses the market price then{at}.\n"
-                               if r.get('est') else f"You sold at {ct_hm(r['t'])}{at}\n")
-                            + "Order: limit buy JOB, paid with all the SOL from the sale\n"
-                            f"Price: ⟦{sig4(lv)}⟧ SOL per JOB (tap to copy)\n"
-                            + (f"Same price: ${lv*usd:.6f} a coin · market cap {cap(lv)} · {1/lv:,.0f} JOB per SOL\n" if usd else f"Same price: {1/lv:,.0f} JOB per SOL\n")
-                            + f"That is {back*100:.0f}% under the market at your sale.\n"
-                            "Then: leave the order. If JOB runs, do not chase.")
+                            f"Limit buy JOB with all the {paid} from your sale.\n"
+                            f"{num}"
+                            "Then leave it. If JOB runs, do not chase.")
             else:
                 msgs.append(f"⚪ CHECK: {name(k)} no longer holds JOB\n"
                             "I could not read a sale price, so I have no buy-back price for it.")
@@ -644,65 +651,70 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                 if x and x[0] >= DUST:
                     q = lambda v: f'{v/1e6:.3f}M'
                     gain = f"This trip: {(b[k]/x[0]-1)*100:+.1f}% coins ({q(x[0])} → {q(b[k])})\n"
-            msgs.append(f"✅ DONE: {name(k)} is back in JOB\n{gain}Nothing to do until the next sell alert.")
+            msgs.append(f"✅ DONE: {name(k)} is back in JOB\n{gain}Nothing to do now.")
             r.clear()
-        elif r.get('out') and r.get('sp') and pn and not r.get('hit') and pn <= level(r):
+        elif r.get('out') and r.get('est') and r.get('sig') and not r.get('rx'):
+            x = tx(r['sig'], ws[k])   # a sale first recorded without a price (paid in USDC/USDT): read it once more, quietly
+            if x is not None:
+                r['rx'] = 1
+                if x and len(x) > 4 and x[4] > 1 and x[0] - x[1] > 0 and usd:
+                    r.update(sp=x[4] / usd / (x[0] - x[1]), spu=x[4] / (x[0] - x[1])); r.pop('est', None)
+        elif r.get('out') and not r.get('hit') and ((r.get('spu') and px.get('JOB') and px['JOB'] <= lvu(r)) or
+                                                   (not r.get('spu') and r.get('sp') and pn and pn <= level(r))):
             r['hit'] = True
-            msgs.append(f"🎯 CHECK YOUR ORDER: {name(k)}\n"
-                        f"JOB is at your buy-back price: market cap {cap(pn)} (your level {cap(level(r))})\n"
-                        "Order placed: it should be filling. Nothing to do.\n"
-                        "No order placed: buy JOB now with the SOL from the sale.")
+            msgs.append(f"🎯 JOB IS AT YOUR BUY-BACK PRICE ({lcap(r)})\n"
+                        f"Wallet: {name(k)}\n"
+                        "If you placed the order: nothing to do.\n"
+                        f"If you did not: buy JOB now with the {'USDC' if r.get('spu') else 'money'} from your sale.")
     dcard = None   # the wallet told to sell on a bounce in a downtrend (this run)
     dcf = tc.get('dump') or {}
     if dump and tc.get('wallets') and dcf.get('on', True) is not False:
         dk = 1 if dcf.get('wallet', 1) else 0
-        if not s['w'].get(str(dk), {}).get('out') and dk not in empty and (b[dk] is None or b[dk] >= DUST):
+        o = s['w'].get(str(1 - dk), {}); why = ''; go = True
+        if o.get('out'):   # the other wallet is out: this one sells only above that sale
+            if not o.get('sp') or not pn: why = f"Only if JOB is above the price {name(1 - dk)} sold at.\n"
+            elif pn < o['sp'] / (1 - cost): go = False
+        if go and not s['w'].get(str(dk), {}).get('out') and dk not in empty and (b[dk] is None or b[dk] >= DUST):
             dcard = dk
             mc = lambda x: f'${x*JOB_SUP/1e6:.2f}M'
-            extra = ''
+            extra = why
             if dump.get('heavy') and dump['heavy'] >= 1.5:
-                extra += f"⚠️ Volume this hour is {dump['heavy']:.1f}x normal: bounces like that kept running about half the time.\n"
-            bots = sum(v[0] for g, v in (flows or {}).items() if g in ('outside', 'bounce bots'))
-            if bots >= 400000: extra += f"Bots bought {bots/1e6:.1f}M JOB in the last 15 min.\n"
-            msgs.append("🔴 DO THIS NOW: SELL\n"
+                extra += "⚠️ Riskier than usual: volume is heavy, so this bounce may keep running.\n"
+            msgs.append("🔴 SELL NOW\n"
                         f"Wallet: {name(dk)}\n"
-                        "Sell: all the JOB in it, for SOL\n"
-                        f"Why: JOB bounced {dump['up']*100:.0f}% off its 6-hour low ({mc(dump['lo'])} → {mc(dump['px'])}) while the trend is down\n"
-                        "Test: about 9 in 10 of these could be bought back 8% lower within 3 days. The misses were pump starts.\n"
+                        "Sell all its JOB.\n"
                         f"{extra}"
-                        f"Good until: {ct_hm(now + dcf.get('good_min', 45) * 60)}. After that, skip it.\n"
-                        "Next: I send your buy-back price within about 5 minutes of the sale.")
+                        f"Good until {ct_hm(now + dcf.get('good_min', 45) * 60)}. After that, skip it.\n"
+                        f"Why: JOB bounced {dump['up']*100:.0f}% in a downtrend ({mc(dump['lo'])} → {mc(dump['px'])}).")
     if ('JOB', 'sell') in fired:   # a STALLING alert: which wallet sells, if any
         outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
         # a wallet whose balance was not read this time counts as holding JOB unless it is known to be out
         ins = [k for k in (0, 1) if k not in outs and (b[k] is None or b[k] >= DUST) and k not in empty and k != dcard]
         m = re.search(r'Up (\d+)% off', next((a for a in al if a.startswith('🔻 JOB STALLING')), ''))
         strong = bool(m and int(m.group(1)) >= 30)
-        until = (f"Good until: {ct_hm(now + 3600)} (alerts this strong still worked up to an hour late in the test)" if strong
-                 else f"Good until: {ct_hm(now + 1200)}. After that, skip it.")
+        until = f"Good until {ct_hm(now + (3600 if strong else 1200))}. After that, skip it."
         do = None
         if len(ins) == 2: do = (0, '')
         elif len(ins) == 1 and outs:
             o = s['w'][str(outs[0])]
-            if not o.get('sp') or not pn: do = (ins[0], f"Only if: JOB is above the sale price of {name(outs[0])}\n")
-            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f"Why this one: {name(outs[0])} is already out and JOB is above its sale ({cap(o['sp']/(1-cost))})\n")
-            else: msgs.append("⚪ NOTHING TO SELL on this alert\n"
-                              f"{name(outs[0], True)} is still out and JOB is under its sale ({cap(o['sp']/(1-cost))}).")
+            if not o.get('sp') or not pn: do = (ins[0], f"Only if JOB is above the price {name(outs[0])} sold at.\n")
+            elif pn >= o['sp'] / (1 - cost): do = (ins[0], '')
+            else: msgs.append("⚪ NOTHING TO DO on this alert\n"
+                              f"{name(outs[0], True)} is still waiting to buy back.")
         if do:
-            msgs.append("🔴 DO THIS NOW: SELL\n"
+            msgs.append("🔴 SELL NOW\n"
                         f"Wallet: {name(do[0])}\n"
-                        "Sell: all the JOB in it, for SOL\n"
-                        f"{do[1]}Why: JOB is stalling after a run (alert below)\n"
-                        f"{until}\n"
-                        "Next: I send your buy-back price within about 5 minutes of the sale.")
+                        "Sell all its JOB.\n"
+                        f"{do[1]}{until}\n"
+                        "Why: JOB ran up and is stalling.")
     st['tw'] = seal(s, key)
     parts, any_out = [], False
     for k in (0, 1):
         r = s['w'].get(str(k), {}); any_out = any_out or bool(r.get('out'))
         parts.append(f"• {name(k)}: " + ('not read this time' if b[k] is None and not r.get('out') else
-                     (f"out since {ct_hm(r['t'])}" + (f", buy-back order at {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
-    todo = ('Waiting for JOB to fall to the buy-back price. Nothing else to do.' if any_out
-            else 'Nothing to do now. I send a 🔴 SELL card when it is time.')
+                     (f"out since {ct_hm(r['t'])}" + (f", buy-back order at {lcap(r)}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
+    todo = ('Waiting for JOB to fall to your buy-back price. Nothing else to do.' if any_out
+            else 'Nothing to do now. I send a 🔴 SELL NOW card when it is time.')
     return msgs, '💱 Trading wallets\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
 
 def main():
@@ -1030,7 +1042,7 @@ def main():
         if ((cfg.get('trade') or {}).get('dump') or {}).get('on', True) is not False:
             dump = dump_eval(agg15(f5s.get('JOB')), h1s.get('JOB'), st.setdefault('dump', {}), (cfg.get('trade') or {}).get('dump') or {}, now)
             print(json.dumps({'dump_bounce': bool(dump)}))   # market fact only: says nothing about any wallet
-        tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump, flows=locals().get('flows'))
+        tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump)
         print(json.dumps({'trade_tracker': 'off' if tw_read is None else 'on', 'wallets_read': tw_read}))
     except Exception as e:
         print('trade check failed', type(e).__name__)
