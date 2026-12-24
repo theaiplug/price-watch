@@ -1648,8 +1648,8 @@ def fills(cfg, st, B, px, f5, now):
     its order account (see order_cmd) between two readings of balances(): JOB down and money up by about its worth
     is a sale, the reverse a buy. So a resting order that fills in parts or whole, paid in SOL or in dollars, is
     seen the run it happens, and so is a swap made by hand. A cancel, a new order or a transfer is not a trade.
-    After a sale the card gives the buy-back price (`back`, 8%, under the sale); after a buy, the wallet's sell number
-    (its rule, see order_keeper). Private: the reading is kept sealed, and nothing here is printed."""
+    After a sale the card gives the buy-back price (`back`, 8%, under the sale) once the sell order is done or at
+    least half of it has sold; after a buy, the wallet's sell number (its rule, see order_keeper). Private: the reading is kept sealed, and nothing here is printed."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; pj = PAIR.get('JOB') or {}
     if len(ws) < 2 or not B or not px.get('JOB') or not pj.get('priceNative'): return []
     solusd = float(pj['priceUsd']) / float(pj['priceNative'])
@@ -1680,11 +1680,14 @@ def fills(cfg, st, B, px, f5, now):
             what = (f"✅ SOLD: {name(k)} sold {q(-dj)} JOB at about {capk(pr * JOB_SUP)} → {money(max(ds, 0), max(du, 0))}"
                     + (f" ({q(v['JOB'])} JOB still in the sell order)" if v['JOB'] >= 1000 else ''))
             do, boxes = '', None
-            if free >= 50 or (v['JOB'] < DUST and free >= 10):
+            left = v['JOB'] * px['JOB']                       # what still waits in the sell order
+            if (v['JOB'] < DUST and free >= 10) or (free >= 50 and free >= left):   # the order is done, or at least half done
                 bp = pr * (1 - back); mark, cap = f"⟦{p5(bp)}⟧", capk(bp * JOB_SUP)
                 sol = free_sol * solusd >= w['USD']
                 do = f"place a buy order with the {money(free_sol if sol else 0, 0 if sol else w['USD'])} in the wallet at {mark} (market cap {cap})"
                 boxes = jup_boxes('buy', name(k), 'SOL' if sol else 'USDC', mark, cap, f"{math.floor(free_sol * 100) / 100:.2f}" if sol else None)
+            elif v['JOB'] >= DUST:
+                do = 'nothing yet. The sell order is still filling; the buy-back comes when most of it has sold.'
             out.append(('sold', name(k), (what, do, boxes)))
         else:
             what = (f"✅ BOUGHT: {name(k)} bought {q(dj)} JOB at about {capk(pr * JOB_SUP)} with {money(max(-ds, 0), max(-du, 0))}"
