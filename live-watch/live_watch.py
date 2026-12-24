@@ -422,8 +422,9 @@ def alert_cmd(text):
     """The owner's own alert lines, sent to the bot as market caps: "alert 2000000" (JOB), "alert chump 1500000",
     several in one message ("alert 2000000 1800000"); "2.0m" and "2000k" are read too. "alerts" lists them.
     "alert off" clears them all (or one coin's: "alert chump off"); "alert off 2000000" removes one line.
+    A word can fix the side the line is watched from, whatever the price is now: "alert 2000000 drop" / "... rise".
     Returns None (not an alert message), {'list': True}, {'bad': True}, {'coin': 'JOB'|'CHUMP'|None, 'off': [caps]}
-    (an empty list = all) or {'coin': 'JOB'|'CHUMP', 'caps': [...]}."""
+    (an empty list = all) or {'coin': 'JOB'|'CHUMP', 'caps': [...]} (with 'dir': 'down'|'up' when a side was named)."""
     t = text.strip().lower().lstrip('/').split('@')[0]
     m = re.match(r'alerts?\b(.*)$', t, re.S)
     if not m: return None
@@ -438,7 +439,27 @@ def alert_cmd(text):
     if any(not 2e4 <= v <= 1e11 for v in vals) or len(vals) > 6: return {'bad': True}
     if re.search(r'\b(off|clear|none|remove|delete|stop)\b', rest): return {'coin': named, 'off': vals}
     if not vals: return {'bad': True}
-    return {'coin': named or 'JOB', 'caps': vals}
+    out = {'coin': named or 'JOB', 'caps': vals}
+    if re.search(r'\b(drops?|down|below|under|dips?|falls?)\b', rest): out['dir'] = 'down'
+    elif re.search(r'\b(rises?|up|above|over|pumps?)\b', rest): out['dir'] = 'up'
+    return out
+
+def _oc_key(cfg):
+    return hashlib.sha256(('owner-cmd|' + json.dumps(cfg.get('mine') or cfg, sort_keys=True, separators=(',', ':'))).encode()).digest()
+
+def helper_requests(cfg, st, now):
+    """Owner messages handed to this run by the owner's helper (the workflow's owner_cmd input), for when the owner
+    asks the helper to set something instead of messaging the bot. The note is sealed with a key made from the private
+    config, so the public run log shows no level; it is taken once, and only within 20 minutes of being made.
+    Returns (message texts, 'ok' | 'unread' | 'old' | None when there is no note)."""
+    blob = (os.environ.get('OWNER_CMD') or '').strip()
+    if not blob: return [], None
+    d = unseal(blob, _oc_key(cfg))
+    if not d or not isinstance(d.get('cmds'), list): return [], 'unread'
+    t = d.get('t') or 0
+    if not now - 1200 <= t <= now + 300 or t <= st.get('oc_t', 0): return [], 'old'
+    st['oc_t'] = t
+    return [str(c)[:200] for c in d['cmds'][:6]], 'ok'
 
 def _oa_key(cfg):
     return hashlib.sha256(('owner-alerts|' + json.dumps(cfg.get('mine') or cfg, sort_keys=True, separators=(',', ':'))).encode()).digest()
@@ -448,7 +469,8 @@ def owner_alerts(cfg, st, px, f5s, cmds, now, since=600):
     neither the repo, the log nor the public cache shows a level. A line set above the price fires when the coin RISES
     to it, a line set under the price when it DROPS to it; it is judged on the highest and lowest price since the last
     check (5-minute candles that began after the line was set), so a short spike or dip still fires it. A line that
-    fired arms again once the price is 5% away from it on the side it started from.
+    fired arms again once the price is 3% away from it on the side it started from. A line set on a named side while
+    the price is already past it waits the same way before its first alert.
     Returns (private messages, what the owner's message did or None, how many lines are kept)."""
     key = _oa_key(cfg); s = unseal(st.get('oa') or '', key) or {'v': 1, 'L': {}}
     L = s.setdefault('L', {}); msgs = []; did = None
@@ -476,11 +498,17 @@ def owner_alerts(cfg, st, px, f5s, cmds, now, since=600):
                 did = 'not set'
                 msgs.append("⚪ ALERT NOT SET this time\nI could not read the price. Send the same message again in a few minutes."); continue
             cur = [x for x in L.get(n) or [] if not any(abs(x['c'] / v - 1) <= 0.002 for v in c['caps'])]
-            cur += [{'c': v, 'd': 'down' if mcs[n] > v else 'up', 'f': 0, 't': round(now)} for v in c['caps']]
+            side = lambda v: c.get('dir') or ('down' if mcs[n] > v else 'up')
+            past = lambda v: mcs[n] <= v if side(v) == 'down' else mcs[n] >= v
+            cur += [{'c': v, 'd': side(v), 'f': int(past(v)), 't': round(now)} for v in c['caps']]
             L[n] = cur[-10:]
             did = 'set'
             msgs.append('✅ ALERT SET\n'
-                        + '\n'.join(f"{n} {fm(v)}: I will tell you when it {'drops' if mcs[n] > v else 'rises'} to it. It is {fm(mcs[n])} now." for v in c['caps'])
+                        + '\n'.join((f"{n} {fm(v)}: it is already {'under' if side(v) == 'down' else 'over'} this line ({fm(mcs[n])} now). "
+                                      f"I will tell you the next time it {'drops' if side(v) == 'down' else 'rises'} to it."
+                                      if past(v) else
+                                      f"{n} {fm(v)}: I will tell you when it {'drops' if side(v) == 'down' else 'rises'} to it. It is {fm(mcs[n])} now.")
+                                     for v in c['caps'])
                         + '\nYour lines now:\n' + show())
     for n in ('JOB', 'CHUMP'):
         mc = mcs.get(n)
@@ -494,14 +522,14 @@ def owner_alerts(cfg, st, px, f5s, cmds, now, since=600):
                     x['f'] = 1
                     msgs.append(f"🔔 YOUR ALERT: {n} dropped to {fm(x['c'])}\n"
                                 + (f"Low {fm(low)} at about {ct_hm(at)}. Now {fm(mc)}." if at and mc > x['c'] else f"Now {fm(mc)}."))
-                elif x.get('f') and mc >= 1.05 * x['c']: x['f'] = 0
+                elif x.get('f') and mc >= 1.03 * x['c']: x['f'] = 0
             else:
                 high, at = (hi[0], hi[1]) if hi and hi[0] > mc else (mc, None)
                 if high >= x['c'] and not x.get('f'):
                     x['f'] = 1
                     msgs.append(f"🔔 YOUR ALERT: {n} rose to {fm(x['c'])}\n"
                                 + (f"High {fm(high)} at about {ct_hm(at)}. Now {fm(mc)}." if at and mc < x['c'] else f"Now {fm(mc)}."))
-                elif x.get('f') and mc <= 0.95 * x['c']: x['f'] = 0
+                elif x.get('f') and mc <= 0.97 * x['c']: x['f'] = 0
     st['oa'] = seal(s, key)
     return msgs, did, sum(len(v or []) for v in L.values())
 
@@ -1578,6 +1606,12 @@ def main():
     # 11. Two-wallet JOB trade tracker (private notes only; the log says nothing about what the wallets did)
     tw_msgs, tw_status = [], None
     reqs = owner_requests()   # read before the tracker: a "lines ..." message sets the buy lines of the wallet that is out
+    try:   # a sealed note from the owner's helper counts as the owner's own message
+        extra, oc = helper_requests(cfg, st, time.time())
+    except Exception:
+        extra, oc = [], 'failed'
+    if oc: print(json.dumps({'helper_message': oc}))
+    if extra: reqs = (reqs or []) + extra
     lines_asked = any(lines_cmd(t) for t in reqs or [])
     alert_asked = any(alert_cmd(t) for t in reqs or [])
     oa_msgs = []

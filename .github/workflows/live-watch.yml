@@ -8,6 +8,10 @@ on:
         description: 'Send a test message to Telegram'
         type: boolean
         default: false
+      owner_cmd:
+        description: 'Sealed note from the owner (optional)'
+        type: string
+        default: ''
 concurrency: live-watch
 jobs:
   watch:
@@ -28,6 +32,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SEND_TEST: ${{ inputs.send_test && '1' || '' }}
+          OWNER_CMD: ${{ inputs.owner_cmd }}
       - uses: actions/cache/save@v4
         if: always()
         with:
