@@ -29,11 +29,14 @@ Alerts:
                           the wallet is then followed and a message goes out when it buys again, sells a
                           quarter or more, or is out (see big_buyers)
 
-Every Telegram message starts with the time, then the owner's holdings (the two coins, then the cash in the same
-wallets: USDC, SOL, ETH) and market caps, then the alerts.
+Every Telegram message is a set of short cards (see short_cards): the time with the market caps; per card one line
+saying what happened and, when there is something to do, one 👉 DO line (plus the boxes of a Jupiter step); then the
+owner's money in one line. Team and bot moves wait and go out together, at most once an hour (see digest). A
+"holdings" message to the bot brings the full holdings, the level list and the two-wallet plan.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
-this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
+this repo. Coin amounts are never stored in the clear (the last balance reading is kept sealed, as a fall-back).
+State lives in state.json (kept between runs by actions/cache).
 Run with DRY_RUN=1 to print alerts instead of sending them.
 """
 import calendar, hashlib, json, math, os, re, time, urllib.error, urllib.request, urllib.parse
@@ -263,14 +266,15 @@ def my_cash(cfg, px, bal=None):
     if not ok: return None
     return ('💵 Cash to buy with: ' + (' · '.join(parts) if parts else 'none'), usd_all)
 
-def my_holdings(cfg, px, amts=None, resting=None, bal=None, buying=None, asof=None):
+def my_holdings(cfg, px, amts=None, resting=None, bal=None, buying=None, asof=None, info=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
     Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved.
     `resting` = [(wallet label, JOB coins)] for coins that sit in a resting sell order: they are not in any wallet, so
     they get a line of their own and a total that counts them, or the coin total would look as if it had dropped.
     `bal` = this run's reading from balances() (when given, JOB and the cash come from it: one request, not one per
     wallet); `buying` = [(wallet label, SOL, dollars)] waiting inside resting buy orders; `asof` = the time of the
-    reading when it is the last good one and not a fresh one."""
+    reading when it is the last good one and not a fresh one; `info` = a dict that gets the dollar totals (for the
+    one-line version, see money_line)."""
     mine = cfg.get('mine') or {}
     out, total = [], 0.0
     try:
@@ -328,6 +332,7 @@ def my_holdings(cfg, px, amts=None, resting=None, bal=None, buying=None, asof=No
                  + ' · '.join(f"{n} {one(s_, u)}" for n, s_, u in buying))
     if (rline or bline) and not missed: allin = f"\n🧮 Everything together: ${total + rusd + busd + (cash[1] if cash else 0):,.0f}"
     aline = f"\n⏱ Balances as of {ct_hm(asof)} (the chain was busy just now)" if asof else ''
+    if info is not None: info.update(coins=total, rest=rusd, buy=busd, cash=cash[1] if cash else 0.0, missed=missed)
     return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + rline + bline + cline + allin + aline
             + (f'\n📊 Market cap now: {caps}' if caps else ''))
 
@@ -374,7 +379,7 @@ def send(lines, private=None, top=None):
     """lines[0] is the time line. `top` (the owner's holdings) goes right under it, before the alerts;
     `private` goes at the end. Both are private: they are sent to Telegram only and never printed."""
     public_text = '\n\n'.join(lines)
-    text = '\n\n'.join(lines[:1] + ([top] if top else []) + lines[1:] + ([private] if private else []))
+    text = '\n\n'.join([lines[0] + ('\n' + top if top else '')] + lines[1:] + ([private] if private else []))
     if os.environ.get('DRY_RUN'):
         print(public_text); return
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
@@ -704,34 +709,6 @@ def touch_eval(c5, h1, ts, dc, now, since=600):
             ts['t'] = round(now)
             return {'num': num, 'lo': lo, 'hi': x[2], 'at': x[0], 'px': c5[-1][4], 'b': b}
     return None
-
-def slice_note(cfg, st, px, amts, n, kind):
-    """One private line under a signal: what a slice means in coins and dollars (sell), or where price sits against
-    the owner's own sale (buy side). Built from the live totals; never logged."""
-    sl, have, p = (cfg.get('slices') or {}).get(n), amts.get(n), px.get(n)
-    if not sl or not have or not p: return None
-    q = lambda x: f'{x/1e6:.2f}M' if x >= 1e6 else f'{x/1e3:.0f}K'
-    sells = (cfg.get('sells') or {}).get(n, [])
-    hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
-    gone = sum(sl[i] for i in hit if i not in rb and i < len(sl))
-    if gone >= 0.95: return None
-    base = have / (1 - gone)
-    if kind == 'sell':
-        nxt = [i for i in range(len(sl)) if i not in hit]
-        if not nxt: return None
-        c = sl[nxt[0]] * base
-        tail = (f' Next sell level ${sells[nxt[0]]*SUP[n]/1e6:.2f}M is {(sells[nxt[0]]/p-1)*100:.0f}% away.'
-                if nxt[0] < len(sells) and sells[nxt[0]] > p else '')
-        return f'👉 One {n} slice = {q(c)} ≈ ${c*p:,.0f} here.{tail}'
-    out = []
-    for i in sorted(hit):
-        if i in rb or i >= len(sl): continue
-        spx = ((cfg.get('sold_px') or {}).get(n) or {}).get(str(i)) or (sells[i] if i < len(sells) else None)
-        if not spx: continue
-        d = (1 - p / spx) * 100
-        out.append(f'👉 Your {n} slice sold at ${spx*SUP[n]/1e6:.2f}M: price is {abs(d):.0f}% {"under" if d >= 0 else "over"} it'
-                   + ('.' if d >= 8 else ' (the test bought back at 8%+ under).'))
-    return '\n'.join(out) or None
 
 def fresh_wallet(w, hours=72):
     """True when the wallet's first transaction is under `hours` old (a newly made wallet), False when it is older
@@ -1542,6 +1519,141 @@ def big_buyers(cfg, st, px, al, now, feed=big_feed, recv=job_recv, bal=job_bal, 
     st['bb'] = seal(s, key)
     return {'feed': tr is not None, 'followed': len(s['w']), 'read': read, 'new': new, 'again': again, 'sold': sold}
 
+# ---- Short cards: what happened, what to do, what you have -----------------------------------------------------------
+JUP = 'https://jup.ag/?tab=limit'
+# answers to a message the owner sent: shown whole
+REPLY = ('✅ LINES', '⚪ LINES', '✅ ALERT', '⚪ ALERT', '🔔 YOUR ALERT LINES', '✏️ YOUR SELL ORDER RULES', '✅ SELL ORDER RULE',
+         '⚪ SELL ORDER RULE', '✅ ORDER ACCOUNT', '⚪ ORDER ACCOUNT')
+# team and bot moves: nothing to act on, so they wait and go out together (see digest)
+CHATTER = re.compile(r'^(🤖 JOB bots|🐳 JOB BIG BUY|📉 JOB TEAM SELLING METER|🟢 CHUMP .* BUY:|(⚠️|🟢) JOB .* (SELLING|BUYING): net)')
+
+def capk(mc):
+    """A market cap the short way: $917K, $1.23M."""
+    return f'${mc/1e6:.2f}M' if mc >= 999500 else f'${mc/1e3:.0f}K'
+
+def short_caps(text):
+    """$0.917M -> $917K (how the owner reads JOB's market cap)."""
+    return re.sub(r'\$0\.(\d{2,3})M\b', lambda m: f"${round(float('0.' + m[1]) * 1000)}K", text)
+
+def jup_boxes(kind, wallet, pay=None, price=None, cap=None):
+    """Every box of Jupiter's order form for one step, one a line, typed values tap-to-copy (the form keeps nothing)."""
+    rows = [f"🔗 ⟦{JUP}⟧", f"• Wallet: {wallet}"]
+    at = f"• Price: {price}" + (f" (market cap {cap})" if cap else '') if price else None
+    if kind == 'buy':
+        coin = pay if pay in ('SOL', 'USDC', 'USDT') else 'SOL or USDC, whichever the sale paid'
+        rows += [f"• Sell: {coin}, " + ('all but about 0.05 for fees' if coin == 'SOL' else 'all of it'),
+                 f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', at, '• Expiry: 1W']
+    elif kind == 'edit':
+        rows += ['• Your Limit Orders → Edit', at, '• If Edit is refused (the order is part filled): cancel it and place it again']
+    elif kind == 'cancel':
+        rows += ['• Your Limit Orders → Cancel']
+    return '\n'.join(x for x in rows if x)
+
+def brief(card):
+    """One card as (what happened, what to do, the boxes of a Jupiter step or None), each built from the card's own
+    text. `do` is '' when there is nothing to do, or starts with "nothing" when it says why."""
+    L = [x for x in card.split('\n') if x.strip()]
+    h = L[0]; w = next((x[8:] for x in L if x.startswith('Wallet: ')), '')
+    body = [x for x in L[1:] if not x.startswith('Wallet: ')]
+    g = lambda pat: (re.search(pat, card) or [None, None])[1]
+    price = g(r'(?:Price|New price): (⟦[^⟧]+⟧)'); capn = g(r'Market cap: ⟦(\d+)⟧'); cap = capk(float(capn)) if capn else None
+    paid = g(r'with all the (\w+)') or 'money'
+    if h.startswith(('🟢 PLACE YOUR BUY-BACK', '🟢 YOUR SELL ORDER FILLED')):
+        at = g(r'Sold at about (\$[\d.,]+[MK]?)')
+        what = f"✅ SOLD: {w}" + (f"'s sell order filled at about {at}" if at else ' sold its JOB')
+        num = (f" at {price}" + (' SOL per JOB' if 'SOL per JOB' in card else '') + (f" (market cap {cap})" if cap else '')) if price else ''
+        return what, f"place the buy-back: limit buy JOB with all the {paid}{num}", jup_boxes('buy', w, paid, price, cap)
+    if h.startswith('🟡 RESTING SELL ORDER'):
+        return f"🟡 SELL ORDER PLACED: {w}'s JOB is in a resting sell order", 'nothing. I send the buy-back number when it sells.', None
+    if h.startswith('⚪ CHECK:'):
+        return h, 'open that wallet and check it: I could not read a sale price, so I have no buy-back price.', None
+    if h.startswith('✅ DONE:'):
+        trip = next((x for x in body if x.startswith('This trip: ')), '')
+        return '✅ BOUGHT BACK: ' + h[len('✅ DONE: '):] + (' · t' + trip[1:] if trip else ''), '', None
+    if h.startswith('✅ SELL ORDER ENDED'):
+        return h + ' (cancelled, or it ran out)', '', None
+    if h.startswith('✅ PART DONE:'):
+        return '✅ PART BOUGHT BACK: ' + h[len('✅ PART DONE: '):], 'nothing. The rest of its money waits at its next buy line.', None
+    if h.startswith('🎯'):
+        tail = body[-1].split(': ', 1)[-1] if body else 'buy JOB now with the money from your sale.'
+        return h + (f' · {w}' if w else ''), f"if your buy order is resting: nothing. If it is not: {tail}", None
+    if h.startswith('🟢 CHASE LINE'):
+        return h + (f' · {w}' if w else ''), f"cancel its resting buys, then buy JOB at market with all the {paid} it has left.", jup_boxes('cancel', w)
+    if h.startswith('🟢 GO:'):
+        why = g(r'Why: (\d+ wallets are buying JOB and only buying, \d+ of them newly made)')
+        what = '🟢 GO: ' + (why if why else 'a run may be starting')
+        if 'CANCEL YOUR SELL ORDER' in h: return what, f"cancel {w}'s resting sell order now, so it keeps its JOB for the run.", jup_boxes('cancel', w)
+        if 'BUY BACK NOW' in h: return what, f"cancel {w}'s limit order, then buy JOB at market with all the {paid}.", jup_boxes('cancel', w)
+        return what, f"nothing. Hold your JOB: no sell cards for the next {g(r'next ([\d.]+) hours') or '24'} hours.", None
+    if h.startswith('🔴 SELL NOW'):
+        why = (g(r'Why: (.+)') or 'JOB is at a sell point').rstrip('.')
+        only = g(r'(Only if JOB is above [^.\n]+)\.'); until = g(r'(Good until [^.\n]+)\.')
+        what = '🔴 SELL SIGNAL: ' + why + (' · ⚠️ heavy volume, riskier than usual' if '⚠️ Riskier' in card else '')
+        return what, (f"sell all the JOB in {w}" + (', o' + only[1:] if only else '') + (f". {until}; after that, skip it." if until else '.')), None
+    if h.startswith('⚪ NOTHING TO DO'):
+        return '⚪ ' + (body[0] if body else h[2:]), '', None
+    if h.startswith('✏️ EDIT YOUR SELL ORDER'):
+        lo = g(r'6-hour low moved to (\$[\d.]+M)'); to = g(r'market cap of (\$[\d.]+M)'); was = g(r'it was (\$[\d.]+M)')
+        return (f"✏️ JOB's 6-hour low moved" + (f' to {lo}' if lo else ''),
+                f"edit {w}'s sell order to {price or 'the new price'}" + (f" (market cap {to}" + (f", it was {was})" if was else ')') if to else ''),
+                jup_boxes('edit', w, None, price, to))
+    if h.startswith('🔔 YOUR ALERT:'):
+        now_ = g(r'(Now \$[\d.]+M)')
+        return h + (f' (n{now_[1:]})' if now_ else ''), '', None
+    if h.startswith('🔔 JOB TOUCHED THE SELL NUMBER'):
+        return h, 'nothing if your sell order rests at this number: it fills by itself, and I send the buy-back number when it does.', None
+    if h.startswith(('💰', '🛒', '⚖️ REBALANCE', '🚀 JOB PUMP MODE ON')) and '). ' in h:
+        what, do = h.split('). ', 1)
+        return what + ')', do[0].lower() + do[1:], None
+    if len(L) > 1 and len(L[1]) <= 80 and not L[1].startswith(('Test:', 'Why:')): h += ' · ' + L[1][0].lower() + L[1][1:]
+    return (h if len(h) <= 170 else h.split('. ')[0] + '.'), '', None
+
+def orders_hint(resting, buying):
+    """What "nothing to do" rests on: the owner's own orders that are waiting."""
+    kinds = [x for x in (('sell order' + 's' * (len(resting) > 1)) if resting else '', ('buy order' + 's' * (len(buying) > 1)) if buying else '') if x]
+    if not kinds: return 'nothing right now.'
+    one = len(resting or []) + len(buying or []) == 1
+    return f"nothing. Your {' and '.join(kinds)} {'is' if one else 'are'} waiting."
+
+def money_line(info, asof=None):
+    """The owner's money in one line (private: Telegram only, never printed)."""
+    if not info: return '💰 YOU HAVE: not read this time. Send "holdings" in a few minutes.'
+    parts = [f"${info['coins'] + info['rest'] + info['buy'] + info['cash']:,.0f}"
+             + (f" without {' and '.join(info['missed'])} (not read this time)" if info['missed'] else '')]
+    if info['buy'] >= 1: parts.append(f"in buy orders ${info['buy']:,.0f}")
+    if info['cash'] >= 1: parts.append(f"loose cash ${info['cash']:,.0f}")
+    return '💰 YOU HAVE: ' + ' · '.join(parts) + (f" (as of {ct_hm(asof)})" if asof else '')
+
+def short_cards(now, px, cards, hint, money):
+    """One message as short cards: (the time line with the market caps, the rest). Each card is one line saying what
+    happened; a card with something to do gets a 👉 DO line with its one number (and the boxes of a Jupiter step);
+    then one line with the owner's money. The rest is private text: Telegram only, never printed."""
+    head = f"🕐 {ct_hm(now)} CT" + ''.join(f" · {n} {capk(px[n] * SUP[n])}" for n in ('JOB', 'CHUMP') if px.get(n))
+    replies, acts, facts, notes = [], [], [], []
+    for c in cards:
+        if c.startswith(REPLY): replies.append(c); continue
+        if c.startswith('🗞'): facts.append(c); notes.append(''); continue
+        what, do, boxes = brief(c)
+        if do and not do.startswith('nothing'): acts.append('\n'.join(x for x in (what, '👉 DO: ' + do, boxes) if x))
+        else: facts.append(what); notes.append(do)
+    blocks = replies + acts
+    if facts: blocks.append('\n'.join(facts + ([] if acts else ['👉 DO: ' + (next((x for x in notes if x), None) or hint)])))
+    return head, short_caps('\n\n'.join(blocks) + (('\n' if len(blocks) == 1 else '\n\n') + money if money else ''))
+
+def digest(cfg, st, chatter, now, due=3300, keep=12):
+    """Team and bot alerts wait here (sealed) and go out as one card when the oldest has waited `due` seconds.
+    Returns that card's text, or None while they wait."""
+    key = _tw_key(cfg); d = unseal(st.get('dg') or '', key) or {'v': 1, 'i': []}
+    d['i'] += [[round(now), a.split('\n')[0][:220]] for a in chatter]
+    out = None
+    if d['i'] and now - d['i'][0][0] >= due:
+        rows = d['i'][-keep:]; more = len(d['i']) - len(rows)
+        out = (f"🗞 TEAM AND BOT MOVES, LAST HOUR ({len(d['i'])})\n" + '\n'.join(f"• {ct_hm(t)} {x}" for t, x in rows)
+               + (f"\n• and {more} more before these" if more else ''))
+        d['i'] = []
+    st['dg'] = seal(d, key)
+    return out
+
 def main():
     if not os.environ.get('WATCH_CONFIG'):
         print('WATCH_CONFIG secret not set yet; nothing to check'); return
@@ -1936,43 +2048,41 @@ def main():
         print('order keeper failed', type(e).__name__)
         if order_asked: ok_msgs = ["⚪ SELL ORDER RULE NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
 
+    # Team and bot moves wait and go out together, at most once an hour; everything else goes out now.
+    chatter = [a for a in al if CHATTER.match(a)]; al_now = [a for a in al if not CHATTER.match(a)]
+    try:
+        news = digest(cfg, st, chatter, now)
+    except Exception:
+        news = None; al_now = al
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
-    print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
+    print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al), 'held_for_digest': len(al) - len(al_now), 'digest': bool(news)}))
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
     other = bool(reqs) and not asked and not lines_asked and not alert_asked and not order_asked
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    need_hold = bool((al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
+    need_hold = bool((al_now or news or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
     rest_o = []; buy_o = []
     if need_hold:
         try: rest_o = resting_orders(cfg, st, bal=(lambda a: (B.get(a) or {}).get('JOB')) if B else job_bal)   # coins inside resting sell orders (private)
         except Exception: rest_o = []
         try: buy_o = buying_orders(cfg, st, B)   # money inside resting buy orders (private)
         except Exception: buy_o = []
-    hold = my_holdings(cfg, px, amts, rest_o, B, buy_o, B_at) if need_hold else None
+    info = {}
+    hold = my_holdings(cfg, px, amts, rest_o, B, buy_o, B_at, info) if need_hold else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
-    # Layout: time, holdings and market caps first, then the alerts, then any private notes. The full level list
-    # is added only when it is asked for, once a day, or when a level is within 10% (it rarely changes).
-    carded = any(m.startswith(('🔴', '⚪ NOTHING')) for m in tw_msgs)   # the two-wallet card already says what to do on a JOB stall
-    notes = [x for x in (slice_note(cfg, st, px, amts, n, k) for n, k in fired if not (carded and (n, k) == ('JOB', 'sell'))) if x] if hold else []
-    near = False
-    for n in ('CHUMP', 'JOB'):
-        if not px.get(n): continue
-        s, r = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
-        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
-        near = near or any(abs(s[i] / px[n] - 1) <= 0.10 for i in range(len(s)) if i not in hit)
-        near = near or any(abs(r[i] / px[n] - 1) <= 0.10 for i in range(len(r)) if i in hit and i not in rb)
-    day = ct_now()[:10]
-    daily = bool(al and plan and st.get('plan_day') != day)
-    if daily:
-        st['plan_day'] = day; json.dump(st, open(SF, 'w'))
-    tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
-    if al or tw_msgs or oa_msgs or ok_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
-        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + oa_msgs + tw_msgs + ok_msgs + ([tw_status] if tw_msgs else []) if x) or None)
+    # Layout: short cards. The time line with the market caps; per card what happened and, when there is something
+    # to do, the one thing to do; then the owner's money in one line. The full holdings, the level list and the
+    # two-wallet plan come with a "holdings" message.
+    money = money_line(info, B_at) if cfg.get('mine') else None
+    hint = orders_hint(rest_o, buy_o)
+    for cards in (oa_msgs + al_now + tw_msgs + ok_msgs, [news] if news else []):
+        if cards:
+            head, body = short_cards(now, px, cards, hint, money)
+            send([head], None, body)
     if asked:
         send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
