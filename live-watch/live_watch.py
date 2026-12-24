@@ -19,6 +19,9 @@ Alerts:
   - <COIN> FAST DROP        price down 8%+ within 15 minutes (see fast_drop); the older, rarer -20%-in-an-hour
                           alert is kept and takes its place when both would fire
   - CHUMP BIG SALE          one wallet sold 3,000,000+ CHUMP within 15 minutes (see chump_big_sales)
+  - JOB TWO-WALLET TRADE    private notes for two trading wallets: which one sells on a JOB STALLING alert, the
+                          buy-back price once a sale is seen, when that price is reached, and when the wallet is
+                          back in JOB (see trade_check)
 
 Every Telegram message starts with the time, then the owner's holdings and market caps, then the alerts.
 
@@ -26,7 +29,7 @@ Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG s
 this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
 Run with DRY_RUN=1 to print alerts instead of sending them.
 """
-import calendar, hashlib, json, os, time, urllib.request, urllib.parse
+import calendar, hashlib, json, math, os, re, time, urllib.error, urllib.request, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
@@ -36,6 +39,7 @@ GTP = {'JOB': ('solana', 'HAUVBmNthCFmG9SRXMvZ1GAXNpU955hkPdSAsC2cx4C8', '9Pq7aL
 DS = {'CHUMP': 'https://api.dexscreener.com/latest/dex/pairs/robinhood/0x714442e9a611f8561a7df108d6d925132937cfb8',
       'JOB': 'https://api.dexscreener.com/latest/dex/pairs/solana/HAUVBmNthCFmG9SRXMvZ1GAXNpU955hkPdSAsC2cx4C8'}
 SUP = {'CHUMP': CHUMP_SUP, 'JOB': JOB_SUP}
+PAIR = {}   # the last DexScreener pair record per coin (USD price and price in the pool's other coin)
 
 def get(url, tries=4):
     for i in range(tries):
@@ -51,6 +55,7 @@ def price(name):
     d = get(DS[name])
     try:
         p = d['pairs'][0] if isinstance(d, dict) else d[0]
+        PAIR[name] = p
         return float(p['priceUsd'])
     except Exception:
         return None
@@ -266,6 +271,16 @@ def plan_lines(cfg, st, px, amts):
         if rows: out.append('\n'.join(rows))
     return ('📋 Your levels\n' + '\n'.join(out)) if out else None
 
+def copy_spans(text):
+    """A value written as ⟦value⟧ becomes a tap-to-copy value in Telegram. Returns the text without the marks and
+    the Telegram entity list (offsets count UTF-16 units, as Telegram does)."""
+    u16 = lambda x: len(x.encode('utf-16-le')) // 2
+    plain, ents = '', []
+    for i, part in enumerate(text.replace('⟧', '⟦').split('⟦')):
+        if i % 2 and part: ents.append({'type': 'code', 'offset': u16(plain), 'length': u16(part)})
+        plain += part
+    return plain, ents
+
 def send(lines, private=None, top=None):
     """lines[0] is the time line. `top` (the owner's holdings) goes right under it, before the alerts;
     `private` goes at the end. Both are private: they are sent to Telegram only and never printed."""
@@ -276,13 +291,20 @@ def send(lines, private=None, top=None):
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
     if not tok or not chat:
         print('Telegram secrets missing:', 'TELEGRAM_BOT_TOKEN' if not tok else '', 'TELEGRAM_CHAT_ID' if not chat else '', '; alerts were:\n' + public_text); return
-    body = urllib.parse.urlencode({'chat_id': chat, 'text': text}).encode()
-    for i in range(3):
-        try:
-            urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{tok}/sendMessage', data=body), timeout=30)
-            return
-        except Exception:
-            time.sleep(5)
+    plain, ents = copy_spans(text)
+    forms = ([{'chat_id': chat, 'text': plain, 'entities': json.dumps(ents)}] if ents else []) + [{'chat_id': chat, 'text': plain}]
+    for form in forms:  # with tap-to-copy values first; the same text without them if Telegram refuses that
+        body = urllib.parse.urlencode(form).encode()
+        for i in range(3):
+            try:
+                urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{tok}/sendMessage', data=body), timeout=30)
+                if os.environ.get('SEND_TEST') and ents: print(json.dumps({'tap_to_copy_sent': 'entities' in form}))
+                return
+            except urllib.error.HTTPError as e:
+                if e.code == 400: break
+                time.sleep(5)
+            except Exception:
+                time.sleep(5)
     raise SystemExit('Telegram send failed')
 
 def owner_requests():
@@ -438,6 +460,188 @@ def slice_note(cfg, st, px, amts, n, kind):
         out.append(f'👉 Your {n} slice sold at ${spx*SUP[n]/1e6:.2f}M: price is {abs(d):.0f}% {"under" if d >= 0 else "over"} it'
                    + ('.' if d >= 8 else ' (the test bought back at 8%+ under).'))
     return '\n'.join(out) or None
+
+# ---- Two-wallet JOB trade tracker --------------------------------------------------------------------------------
+SOL_RPC = os.environ.get('SOL_RPC', 'https://api.mainnet-beta.solana.com')
+WSOL = 'So11111111111111111111111111111111111111112'
+DUST = 20000   # a trading wallet "holds JOB" from this many coins up
+ACCTS = {}     # wallet -> its JOB token accounts, filled by job_bal (addresses stay in memory)
+
+def sol_rpc(method, params, tries=3):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+    for i in range(tries):
+        try:
+            d = json.load(urllib.request.urlopen(urllib.request.Request(SOL_RPC, data=body, headers={'Content-Type': 'application/json'}), timeout=15))
+            if 'result' in d: return d['result'], True
+        except Exception:
+            pass
+        time.sleep(1.5 * (i + 1))
+    return None, False
+
+def job_bal(w):
+    r, ok = sol_rpc('getTokenAccountsByOwner', [w, {'mint': GTP['JOB'][2]}, {'encoding': 'jsonParsed'}])
+    if not ok or r is None: return None
+    if r['value']: ACCTS[w] = [a['pubkey'] for a in r['value']]
+    return sum(float(a['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for a in r['value'])
+
+def job_tx(sig, w):
+    """One transaction seen from wallet w: (JOB before, JOB after, SOL gained incl. wrapped SOL, block time).
+    None when it could not be read; () when it failed on chain and so changed nothing."""
+    t, ok = sol_rpc('getTransaction', [sig, {'encoding': 'jsonParsed', 'maxSupportedTransactionVersion': 1, 'commitment': 'confirmed'}])
+    if not ok or not t or not t.get('meta'): return None
+    if t['meta'].get('err'): return ()
+    m = t['meta']
+    tok = lambda side, mint: sum(float(b['uiTokenAmount']['uiAmount'] or 0) for b in (m.get(side) or [])
+                                 if b.get('owner') == w and b.get('mint') == mint)
+    keys = [k['pubkey'] if isinstance(k, dict) else k for k in t['transaction']['message']['accountKeys']]
+    sol = 0.0
+    if w in keys:
+        i = keys.index(w); sol = (m['postBalances'][i] - m['preBalances'][i]) / 1e9
+        if i == 0: sol += m.get('fee', 0) / 1e9   # the network fee the wallet paid is not part of the trade price
+    sol += tok('postTokenBalances', WSOL) - tok('preTokenBalances', WSOL)
+    return tok('preTokenBalances', GTP['JOB'][2]), tok('postTokenBalances', GTP['JOB'][2]), sol, t.get('blockTime') or 0
+
+def last_job_out(w, accts=None, limit=8, budget=40):
+    """The newest transaction in which wallet w's JOB went down by DUST or more: (signature, before, after, SOL gained,
+    time). () when none is among its newest transactions; None when the chain could not be read. Looks through the
+    wallet's JOB token accounts when they are known (only its JOB moves show up there), else through the wallet itself."""
+    sigs = []
+    for a in (accts or [w]):
+        r, ok = sol_rpc('getSignaturesForAddress', [a, {'limit': limit}])
+        if not ok or r is None: return None
+        sigs += r
+    t0 = time.time(); seen = set()
+    for x in sorted(sigs, key=lambda x: -(x.get('blockTime') or 0)):
+        if x.get('err') or x['signature'] in seen: continue
+        seen.add(x['signature'])
+        if time.time() - t0 > budget: return None
+        r = job_tx(x['signature'], w)
+        if r is None: return None   # never skip an unread transaction: an older sale must not stand in for the newest
+        if r and r[0] - r[1] >= DUST: return (x['signature'],) + r
+    return ()
+
+def _tw_key(cfg):
+    return hashlib.sha256(('two-wallet|' + json.dumps(cfg.get('mine'), sort_keys=True, separators=(',', ':'))).encode()).digest()
+
+def _tw_xor(data, key, nonce):
+    ks = b''; i = 0
+    while len(ks) < len(data):
+        ks += hashlib.sha256(key + nonce + i.to_bytes(4, 'big')).digest(); i += 1
+    return bytes(a ^ b for a, b in zip(data, ks))
+
+def seal(obj, key):
+    nonce = os.urandom(8)
+    return (nonce + _tw_xor(json.dumps(obj, separators=(',', ':')).encode(), key, nonce)).hex()
+
+def unseal(text, key):
+    try:
+        raw = bytes.fromhex(text)
+        d = json.loads(_tw_xor(raw[8:], key, raw[:8]).decode())
+        return d if isinstance(d, dict) and d.get('v') == 1 else None
+    except Exception:
+        return None
+
+def sig4(x):
+    """A small number with four meaningful digits and no exponent, e.g. 0.00001672."""
+    return f'{x:.{max(0, 3 - int(math.floor(math.log10(abs(x)))))}f}' if x else '0'
+
+def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx):
+    """Private notes for two JOB trading wallets: on a JOB STALLING alert, which wallet sells; once a sale is seen,
+    the buy-back price (`back` under the market price at the sale); when that price is reached; and when the wallet
+    holds JOB again. The second wallet sells only on a later alert at or above the first one's sale while that one is out.
+
+    Wallets: WATCH_CONFIG "trade": {"wallets": [first, second]} or, without it, the two "mine" JOB wallets holding the
+    fewest coins when the tracker first runs (three or more wallets needed). Optional "trade": {"back": 0.08,
+    "cost": 0.012, "on": false}. What is saved between runs (which wallet is out, its sale price and time) is kept
+    sealed with a key made from the private wallet list, so the public cache shows nothing; no coin amount is saved.
+    Returns (messages, status line, read_ok); the texts are private: Telegram only, never printed."""
+    tc = cfg.get('trade') or {}
+    mine = (cfg.get('mine') or {}).get('JOB') or []
+    if tc.get('on', True) is False or not (tc.get('wallets') or len(mine) >= 3): return [], None, None
+    key = _tw_key(cfg); s = unseal(st.get('tw') or '', key) or {'v': 1, 'w': {}}
+    back, cost = tc.get('back', 0.08), tc.get('cost', COST['JOB'])
+    ws = list(tc.get('wallets') or [])[:2]
+    if len(ws) < 2:
+        pick = s.get('pick')
+        if not pick or max(pick) >= len(mine):
+            allb = [bal(w) for w in mine]
+            if any(b is None for b in allb): return [], None, False
+            two = sorted(range(len(mine)), key=lambda i: allb[i])[:2]
+            pick = s['pick'] = sorted(two, key=lambda i: -allb[i])   # the bigger of the two goes first
+            s['w'] = {}
+        ws = [mine[i] for i in pick]
+    b = [bal(w) for w in ws]
+    try:
+        pn = float(PAIR['JOB']['priceNative']); usd = px['JOB'] / pn   # JOB in SOL, and dollars per SOL
+    except Exception:
+        pn = usd = None
+    name = lambda k, first=False: ('W' if first else 'w') + f'allet {k+1} ({ws[k][:6]}…)'
+    cap = lambda sol_px: f'${sol_px*usd*JOB_SUP/1e6:.3f}M' if usd else f'{sig4(sol_px)} SOL a coin'
+    level = lambda r: r['sp'] / (1 - cost) * (1 - back)   # 8% under the market price at the sale
+    msgs, empty = [], set()
+    for k in (0, 1):
+        r = s['w'].setdefault(str(k), {})
+        if b[k] is None: continue
+        if b[k] >= DUST and ACCTS.get(ws[k]): r['ta'] = ACCTS[ws[k]]   # remembered (sealed) in case the account is closed by a sale
+        if b[k] < DUST and not r.get('out'):
+            mv = last_out(ws[k], ACCTS.get(ws[k]) or r.get('ta'))
+            if mv is None: b[k] = None; empty.add(k); continue          # chain not read: try again next run
+            r.clear(); r.update(out=True, t=round(now))
+            if mv:
+                sold = mv[1] - mv[2]; r.update(sig=mv[0], t=mv[4] or round(now))
+                if mv[3] > 0.001 and sold > 0: r['sp'] = mv[3] / sold
+                elif f5 and usd:   # no SOL came back in that transaction: use the market price at that time
+                    c = [x for x in f5 if x[0] <= r['t']]
+                    if c: r.update(sp=c[-1][4] * (1 - cost) / usd, est=True)
+            if r.get('sp'):
+                lv = level(r)
+                msgs.append(f"✅ {name(k, True)} " + ('has been out of JOB since' if r.get('est') else 'sold all its JOB at') + f" {ct_hm(r['t'])}"
+                            + (f" (market cap about {cap(r['sp']/(1-cost))})" if usd else '') + '.'
+                            + (' I could not read a sale price, so this uses the market price at that time.' if r.get('est') else '') + '\n'
+                            f"Buy-back price, {back*100:.0f}% under the market at your sale:\n"
+                            f"⟦{sig4(lv)}⟧ SOL a coin" + (f" · about ${lv*usd:.6f} · market cap {cap(lv)}" if usd else '') + '\n'
+                            f"That is {1/lv:,.0f} JOB per SOL. Place a limit buy there with all the SOL from the sale. "
+                            f"If JOB runs, leave the order and wait.")
+            else:
+                msgs.append(f"💱 {name(k, True)} no longer holds JOB, but I could not read a sale price, so there is no buy-back price for it.")
+        elif b[k] >= DUST and r.get('out'):
+            gain = ''
+            if r.get('sig'):
+                x = tx(r['sig'], ws[k])
+                if x and x[0] >= DUST:
+                    q = lambda v: f'{v/1e6:.3f}M'
+                    gain = f" This trip: {(b[k]/x[0]-1)*100:+.1f}% coins ({q(x[0])} → {q(b[k])})."
+            msgs.append(f"✅ {name(k, True)} is back in JOB.{gain}")
+            r.clear()
+        elif r.get('out') and r.get('sp') and pn and not r.get('hit') and pn <= level(r):
+            r['hit'] = True
+            msgs.append(f"🎯 JOB is at the buy-back price for {name(k)}: market cap {cap(pn)} (level {cap(level(r))}).\n"
+                        f"A resting limit order should be filling. No order placed? Buy now with the SOL from the sale.")
+    if ('JOB', 'sell') in fired:   # a STALLING alert: which wallet sells, if any
+        outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
+        # a wallet whose balance was not read this time counts as holding JOB unless it is known to be out
+        ins = [k for k in (0, 1) if k not in outs and (b[k] is None or b[k] >= DUST) and k not in empty]
+        m = re.search(r'Up (\d+)% off', next((a for a in al if a.startswith('🔻 JOB STALLING')), ''))
+        late = (f"This alert says Up {m.group(1)}%: in the test those still worked when acted on up to an hour late."
+                if m and int(m.group(1)) >= 30 else f"Alert time {ct_hm(now)}. More than 20 minutes late? Skip this one.")
+        do = None
+        if len(ins) == 2: do = (0, '')
+        elif len(ins) == 1 and outs:
+            o = s['w'][str(outs[0])]
+            if not o.get('sp') or not pn: do = (ins[0], f" Only if the price is above {name(outs[0])}'s sale.")
+            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f" This alert is above {name(outs[0])}'s sale ({cap(o['sp']/(1-cost))}).")
+            else: msgs.append(f"💱 Two-wallet trade: no sale on this alert. {name(outs[0], True)} is still out and the price "
+                              f"is under its sale ({cap(o['sp']/(1-cost))}).")
+        if do:
+            msgs.append(f"💱 Two-wallet trade: sell all of {name(do[0])} now.{do[1]} "
+                        f"I will send the buy-back price when I see the sale.\n{late}")
+    st['tw'] = seal(s, key)
+    parts = []
+    for k in (0, 1):
+        r = s['w'].get(str(k), {})
+        parts.append(f"{k+1} ({ws[k][:6]}…) " + ('not read' if b[k] is None and not r.get('out') else
+                     (f"out since {ct_hm(r['t'])}" + (f", buy-back {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
+    return msgs, '💱 Trading wallets: ' + ' · '.join(parts), all(x is not None for x in b)
 
 def main():
     if not os.environ.get('WATCH_CONFIG'):
@@ -757,6 +961,14 @@ def main():
     al[:0] = urgent  # these go first
     print(json.dumps({'fast_drop': dlog, 'big_sale': None if sales is None else len(sales), 'pool_txs_read': st.get('bs', {}).get('seen')}))
 
+    # 11. Two-wallet JOB trade tracker (private notes only; the log says nothing about what the wallets did)
+    tw_msgs, tw_status = [], None
+    try:
+        tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now)
+        print(json.dumps({'trade_tracker': 'off' if tw_read is None else 'on', 'wallets_read': tw_read}))
+    except Exception as e:
+        print('trade check failed', type(e).__name__)
+
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
@@ -764,7 +976,7 @@ def main():
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
     other = bool(reqs) and not asked
     amts = {}
-    hold = my_holdings(cfg, px, amts) if (al or asked or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
@@ -782,16 +994,19 @@ def main():
     daily = bool(al and plan and st.get('plan_day') != day)
     if daily:
         st['plan_day'] = day; json.dump(st, open(SF, 'w'))
-    tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
-    if al:
-        send([f'🕐 {ct_now()}'] + al, tail, hold)
+    tail = '\n\n'.join(tw_msgs + notes + ([plan] if plan and (near or daily) else [])) or None
+    if al or tw_msgs:
+        send([f'🕐 {ct_now()}'] + (al or ['💱 JOB two-wallet trade']), tail, hold)
     if asked:
-        send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], plan,
+        send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
     elif other:
         send([f'🕐 {ct_now()}', 'Send "holdings" and I will reply with your CHUMP and JOB totals, their value, and where each coin sits against your levels. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
-        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"], None, hold)
+        tip = (f"Buy-back prices will be tap-to-copy, like this (JOB in SOL now): ⟦{sig4(float(PAIR['JOB']['priceNative']))}⟧"
+               if tw_status and PAIR.get('JOB') else None)
+        send([f'🕐 {ct_now()}', f"✅ Watcher is live. CHUMP ${status['CHUMP']/1e6:.2f}M · JOB ${status['JOB']/1e6:.2f}M · mode {st['mode']}"],
+             '\n'.join(x for x in (tw_status, tip) if x) or None, hold)
 
 if __name__ == '__main__':
     main()
