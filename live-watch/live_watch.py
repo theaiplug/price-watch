@@ -1604,7 +1604,8 @@ def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None):
                'all of it but about 0.05 for fees' if coin == 'SOL' else 'MAX')
         rows += [f"• Sell: {coin}", f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', f"• Amount: {how}", at, '• Expiry: 1W']
     elif kind == 'sell':
-        rows += ['• Sell: JOB', f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', '• Amount: MAX', at, '• Expiry: 1W']
+        how = f"⟦{amount}⟧ (only the coins that came back. The rest of this wallet stays free, so do not tap MAX)" if amount else 'MAX'
+        rows += ['• Sell: JOB', f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', f"• Amount: {how}", at, '• Expiry: 1W']
     elif kind == 'edit':
         rows += ['• Your Limit Orders → Edit', at, '• If Edit is refused (the order is part filled): Cancel it, then place it again']
     elif kind == 'cancel':
@@ -1890,7 +1891,8 @@ def fills(cfg, st, B, px, f5, now):
     is a sale, the reverse a buy. So a resting order that fills in parts or whole, paid in SOL or in dollars, is
     seen the run it happens, and so is a swap made by hand. A cancel, a new order or a transfer is not a trade.
     After a sale the card gives the buy-back price (`back`, 8%, under the sale) once the sell order is done or at
-    least half of it has sold; after a buy, the wallet's sell number (its rule, see order_keeper). Private: the reading is kept sealed, and nothing here is printed."""
+    least half of it has sold; after a buy, the wallet's sell number (its rule, see order_keeper) and, when the
+    wallet keeps other coins free, the amount: only the coins that came back. Private: the reading is kept sealed, and nothing here is printed."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; pj = PAIR.get('JOB') or {}
     if len(ws) < 2 or not B or not px.get('JOB') or not pj.get('priceNative'): return []
     solusd = float(pj['priceUsd']) / float(pj['priceNative'])
@@ -1951,12 +1953,14 @@ def fills(cfg, st, B, px, f5, now):
             if go_on: do = 'nothing. GO is on: hold your JOB.'
             elif in_buy < 10 and w['JOB'] >= DUST:
                 pay = 'SOL' if -ds * solusd >= -du else 'USDC'
+                back_j = tr[3] if tr and tr[0] == 'done' else None    # the coins the finished round trip brought back
+                amt = str(math.floor(back_j)) if back_j and w['JOB'] - back_j >= DUST else None   # the wallet keeps other coins free: sell only these
                 if pct and lo:
                     sp = (1 + pct) * lo; mark, cap = f"⟦{p5(sp)}⟧", capk(sp * JOB_SUP)
                     do = f"place a sell order · {nm(k)} · at {cap} ({pct*100:g}% above the 6-hour low)"
-                    boxes = jup_boxes('sell', name(k), pay, mark, cap)
+                    boxes = jup_boxes('sell', name(k), pay, mark, cap, amt)
                 else:
-                    do = f"place a sell order · {nm(k)} · at your sell number"; boxes = jup_boxes('sell', name(k), pay)
+                    do = f"place a sell order · {nm(k)} · at your sell number"; boxes = jup_boxes('sell', name(k), pay, amount=amt)
             out.append(('bought', name(k), (what, do, boxes)))
     st['fl'] = seal(f, key); st['jg'] = seal(g, key)
     return out
