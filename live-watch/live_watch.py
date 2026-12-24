@@ -661,6 +661,27 @@ def dump_eval(c15, h1, ds, dc, now):
     avg = sum(x[5] for x in before) / len(before) * 4 if before else 0
     return {'lo': lo, 'px': last[4], 'up': last[4] / lo - 1, 'heavy': (hour / avg) if avg else None}
 
+def touch_eval(c5, h1, ts, dc, now, since=600):
+    """JOB reaching the sell number between two checks. The number is `bounce` (12%) above the low of the 6 hours
+    before it: the same number the bounce card uses, but that card waits for a finished 15 minutes, so a short spike
+    to the number sends nothing. This fires when a 5-minute candle since the last check reached the number (the low
+    came first), the number is under the price of 3 days ago, and it has not fired in the last `cool_min` (60).
+    ts = saved state (changed in place); dc = WATCH_CONFIG "trade" -> "dump" settings (all optional).
+    Returns None or {'num', 'lo', 'hi', 'at', 'px', 'b'} (prices of one coin). Public market data only."""
+    if not c5 or len(c5) < 80 or not h1 or len(h1) < 74: return None
+    b, cool = dc.get('bounce', 0.12), dc.get('cool_min', 60) * 60
+    if now - ts.get('t', 0) < cool: return None
+    p72 = next((x[4] for x in reversed(h1) if x[0] <= now - 72 * 3600), None)
+    if not p72: return None
+    for x in [y for y in c5 if y[0] >= now - since]:   # oldest first
+        six = [y[3] for y in c5 if x[0] - 6 * 3600 <= y[0] < x[0] and y[3]]
+        if len(six) < 60: continue
+        lo = min(six); num = (1 + b) * lo
+        if x[2] >= num and num < p72:
+            ts['t'] = round(now)
+            return {'num': num, 'lo': lo, 'hi': x[2], 'at': x[0], 'px': c5[-1][4], 'b': b}
+    return None
+
 def slice_note(cfg, st, px, amts, n, kind):
     """One private line under a signal: what a slice means in coins and dollars (sell), or where price sits against
     the owner's own sale (buy side). Built from the live totals; never logged."""
@@ -1622,13 +1643,23 @@ def main():
         print('owner alerts failed', type(e).__name__)
         if alert_asked: oa_msgs = ["⚪ ALERT NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
     try:
-        dump = None
-        if ((cfg.get('trade') or {}).get('dump') or {}).get('on', True) is not False:
-            dump = dump_eval(agg15(f5s.get('JOB')), h1s.get('JOB'), st.setdefault('dump', {}), (cfg.get('trade') or {}).get('dump') or {}, now)
+        dump = None; dump_cfg = (cfg.get('trade') or {}).get('dump') or {}; dump_on = dump_cfg.get('on', True) is not False
+        if dump_on:
+            dump = dump_eval(agg15(f5s.get('JOB')), h1s.get('JOB'), st.setdefault('dump', {}), dump_cfg, now)
             print(json.dumps({'dump_bounce': bool(dump)}))   # market fact only: says nothing about any wallet
         go = go_eval(push_n, push_fresh, px.get('JOB'), h1s.get('JOB'), (cfg.get('trade') or {}).get('go') or {})
         print(json.dumps({'go': bool(go)}))   # market fact only
         tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump, go=go, cmds=reqs)
+        if dump_on:   # the sell number reached between two checks (a market fact; sent with the private notes)
+            if dump: st.setdefault('touch', {})['t'] = round(now)   # the bounce card covers it
+            tch = None if (dump or go or st['mode'] == 'pump') else touch_eval(f5s.get('JOB'), h1s.get('JOB'), st.setdefault('touch', {}), dump_cfg, now, since)
+            print(json.dumps({'sell_touch': bool(tch)}))
+            busy = any((r or {}).get('out') for r in ((unseal(st.get('tw') or '', _tw_key(cfg)) or {}).get('w') or {}).values())
+            if tch and not busy and not tw_msgs:   # a wallet that is out, or a card of the tracker, already says what to do
+                fmj = lambda q: f'${q * JOB_SUP / 1e6:.3f}M'
+                oa_msgs.append(f"🔔 JOB TOUCHED THE SELL NUMBER {fmj(tch['num'])} at about {ct_hm(tch['at'])}\n"
+                               f"That is {tch['b']:.0%} above the 6-hour low ({fmj(tch['lo'])}). Now {fmj(tch['px'])}.\n"
+                               "A sell order resting at this number fills by itself. When yours fills, I send the buy-back number.")
         lres = next((m.split('\n')[0].split(':')[0][2:].lower() for m in tw_msgs if m.startswith(('✅ LINES', '⚪ LINES'))), None)
         print(json.dumps({'trade_tracker': 'off' if tw_read is None else 'on', 'wallets_read': tw_read, 'lines_message': lres if lines_asked else None}))
     except Exception as e:
