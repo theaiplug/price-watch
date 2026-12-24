@@ -1182,15 +1182,23 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             'Next: a 🔴 SELL NOW card names ONE wallet. The other sells only if JOB goes higher after that.')
     return msgs, '📋 YOUR TWO TRADING WALLETS\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
 
-def resting_orders(cfg, st, tx=job_tx):
-    """The trading wallets whose JOB sits in a resting sell order, as [(label, coins)]: from the tracker's sealed notes
-    and the transaction that moved the coins out. Private: used only in the owner's holdings text, never printed."""
+def resting_orders(cfg, st, tx=job_tx, bal=job_bal):
+    """The trading wallets whose JOB sits in a resting sell order, as [(label, coins)]. Where the wallet's order
+    account is known (see order_cmd) the coins are read there, which also covers an order for part of the wallet and
+    an order that has sold in part; otherwise from the tracker's sealed notes and the transaction that moved the coins
+    out. Private: used only in the owner's holdings text, never printed."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
     if len(ws) < 2: return []
     w = (unseal(st.get('tw') or '', _tw_key(cfg)) or {}).get('w') or {}
+    va = (unseal(st.get('ok') or '', _tw_key(cfg)) or {}).get('va') or {}
     names = [str(x) for x in (tc.get('names') or [])[:2]]
     out = []
     for k in (0, 1):
+        if va.get(str(k)):
+            vj = bal(va[str(k)])
+            if vj is not None:
+                if vj >= 1: out.append((names[k] if len(names) == 2 and names[k] else f'wallet {k+1}', vj))
+                continue
         r = w.get(str(k)) or {}
         if not (r.get('out') and r.get('rest') and r.get('sig')): continue
         x = tx(r['sig'], ws[k])
@@ -1202,12 +1210,17 @@ def order_cmd(text):
     """A message to the bot about a resting sell order: "sell order <wallet name> <percent>" = that wallet's sell order
     stands <percent> above JOB's 6-hour low ("at <price>" after it = the price the order holds now); "sell orders"
     lists them; "sell orders off" forgets them all ("sell order <wallet name> off" one).
-    Returns None (not such a message), {'list': True}, {'off': True, 'who': text} or {'who': text, 'pct': 0.12, 'p': price|None}."""
+    "sell order <wallet name> vault <address>" = the account that holds this wallet's open orders at the order service,
+    so an order for part of the wallet and a part fill can be read too.
+    Returns None (not such a message), {'list': True}, {'off': True, 'who': text}, {'who': text, 'vault': address}
+    or {'who': text, 'pct': 0.12, 'p': price|None}."""
     t = text.strip().lower().lstrip('/').split('@')[0]
     m = re.match(r'sell orders?\b(.*)$', t, re.S)
     if not m: return None
     rest = m.group(1).strip()
     if rest in ('', 'list', 'show'): return {'list': True}
+    mv = re.search(r'\b(?i:vault)\s+([1-9A-HJ-NP-Za-km-z]{32,44})\s*$', text.strip())   # the address keeps its own letter case
+    if mv: return {'who': re.sub(r'\s*\bvault\b.*$', '', rest, flags=re.S).strip(), 'vault': mv.group(1)}
     if re.search(r'\b(off|clear|none|remove|stop)\b', rest):
         return {'off': True, 'who': re.sub(r'\b(off|clear|none|remove|stop)\b', ' ', rest).strip()}
     price = None
@@ -1217,17 +1230,23 @@ def order_cmd(text):
     if not mp or not 1 <= float(mp.group(1)) <= 60: return {'bad': True}
     return {'who': rest[:mp.start()].strip(), 'pct': float(mp.group(1)) / 100, 'p': price}
 
-def order_keeper(cfg, st, px, f5, cmds, now):
+def order_keeper(cfg, st, px, f5, cmds, now, bal=job_bal, cash=None):
     """Keeps a resting sell order's price current. Each trading wallet can have a rule "its sell order stands N% above
     JOB's 6-hour low" (set with order_cmd; kept sealed, like the tracker's notes). While the tracker reads that wallet
     as a RESTING SELL ORDER, this works out the price the rule gives now (5-minute candle lows of the last 6 hours)
     and, when it differs from the price last given by "trade": {"keeper": {"move": 0.01}} (1%) or more and no card went
     out for that wallet in the last "gap_min" (30) minutes, sends one card with the new price to type.
+    With the wallet's order account known (a "... vault <address>" message; the address is kept sealed), an order counts
+    as waiting while that account holds JOB, so an order for only part of the wallet is kept too; and when such an
+    order is gone from the account while the wallet holds dollars, the buy-back card goes out (the tracker sends it
+    itself when a whole wallet was sold): the buy-back price is `back` (8%) under the order's price.
     Returns (private messages, what the owner's message did or None, how many wallets have a rule)."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
     if len(ws) < 2: return [], None, 0
     kc = tc.get('keeper') or {}; move, gap = kc.get('move', 0.01), kc.get('gap_min', 30) * 60
     key = _tw_key(cfg); o = unseal(st.get('ok') or '', key) or {'v': 1, 'w': {}}
+    va = o.setdefault('va', {})   # wallet number -> its order account
+    cash = cash or stable_bal; back = tc.get('back', 0.08)
     tw = (unseal(st.get('tw') or '', key) or {}).get('w') or {}
     names = [str(x) for x in (tc.get('names') or [])[:2]]
     tag = lambda k: f'{ws[k][:4]}…{ws[k][-4:]}'
@@ -1245,6 +1264,13 @@ def order_keeper(cfg, st, px, f5, cmds, now):
     for c in [x for x in (order_cmd(t) for t in (cmds or [])) if x]:
         if c.get('list'):
             did = 'list'; msgs.append('✏️ YOUR SELL ORDER RULES\n' + show())
+        elif c.get('vault'):
+            k = who(c['who'])
+            if k is None: did = 'not set'; msgs.append("⚪ ORDER ACCOUNT NOT SET: I could not tell which wallet"); continue
+            va[str(k)] = c['vault']; did = 'set'
+            msgs.append("✅ ORDER ACCOUNT NOTED\n"
+                        f"Wallet: {name(k)}\n"
+                        "I now read this wallet's open sell orders directly: an order for part of the wallet and a part fill are followed too.")
         elif c.get('off'):
             k = who(c['who']) if c['who'] else None
             if c['who'] and k is None: did = 'not set'; msgs.append("⚪ SELL ORDER RULE NOT CHANGED: I could not tell which wallet"); continue
@@ -1264,8 +1290,25 @@ def order_keeper(cfg, st, px, f5, cmds, now):
                         + (f" Price now: ⟦{p5(p)}⟧ ({mcap(p)}).\n" if p else '\n')
                         + f"I send a card when that price moves {move*100:g}% or more.")
     for k, r in o['w'].items():
-        if not (tw.get(k) or {}).get('rest'):   # no sell order waiting for this wallet: nothing to keep, start fresh next time
-            if did != 'set': r.pop('p', None)
+        t_rest = bool((tw.get(k) or {}).get('rest'))
+        vj = bal(va[k]) if va.get(k) else None   # JOB inside this wallet's open sell orders (None: account not known, or not read)
+        if va.get(k) and vj is None and not t_rest: continue   # not read this time: decide next run
+        if vj is not None and vj >= DUST: r['vo'] = 1          # an order is open at the order account
+        if not (t_rest or (vj is not None and vj >= DUST)):    # no sell order waiting for this wallet
+            if r.pop('vo', None) and r.get('p') and not (tw.get(k) or {}).get('out'):
+                # an order for part of the wallet is gone from the order account: with dollars in the wallet, it filled
+                left = cash(ws[int(k)])
+                if left is None: r['vo'] = 1; continue   # dollars not read: decide next run
+                if left >= 50:
+                    bp = r['p'] * (1 - back)
+                    msgs.append('🟢 YOUR SELL ORDER FILLED: PLACE YOUR BUY-BACK\n'
+                                f"Wallet: {name(int(k))}\n"
+                                f"Sold at about {mcap(r['p'])}.\n"
+                                "Limit buy JOB with all the USDC from this sale.\n"
+                                f"Price: ⟦{p5(bp)}⟧ (tap to copy)\n"
+                                f"Market cap: ⟦{round(bp*JOB_SUP, -3):.0f}⟧ (tap to copy)\n"
+                                "Then leave it. If a 🟢 GO card comes, buy back at market instead.")
+            if did != 'set': r.pop('p', None)   # nothing to keep: start fresh next time
             r.pop('t', None); continue
         if not lo: continue
         num = (1 + r['pct']) * lo
