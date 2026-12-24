@@ -719,6 +719,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     it sold and its lines (or, without lines, its buy-back price) were not reached yet: the dollars then sit in a
     resting order. "lines off" ends that wait. The word "hold" in the message stops sell cards for the other wallet
     meanwhile.
+    A buy-back price or a buy line counts as reached when the lowest price since the last check (5-minute candle lows of
+    the last 10 minutes) touched it, not only when the price at this moment is there.
     A wallet whose JOB left with nothing paid for it (under a quarter of its value in SOL or dollars in that transaction)
     is read as a RESTING SELL ORDER, not a sale: no buy-back price is guessed. When dollars for most of those coins show
     up in the wallet, the order has filled and the buy-back card goes out with the real sale price (dollars in the wallet
@@ -749,6 +751,12 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         pn = float(PAIR['JOB']['priceNative']); usd = px['JOB'] / pn   # JOB in SOL, and dollars per SOL
     except Exception:
         pn = usd = None
+    # the lowest JOB price since the last check (5-minute candle lows of the last 10 minutes): a dip that came and went
+    # between two checks still counts as reaching a buy-back price or a buy line
+    lo_usd = px.get('JOB')
+    if lo_usd and f5:
+        dips = [x[3] for x in f5 if x[0] >= now - 600 and x[3]]
+        if dips: lo_usd = min(lo_usd, min(dips))
     tag = lambda k: f'{ws[k][:4]}…{ws[k][-4:]}'   # start and end of the address, the way wallet apps show it
     names = [str(x) for x in (tc.get('names') or [])[:2]]
     name = lambda k, first=False: (f'{names[k]} ({tag(k)})' if len(names) == 2 and names[k]
@@ -878,8 +886,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                 r['rx'] = 1
                 if x and len(x) > 4 and x[4] > 1 and x[0] - x[1] > 0 and usd:
                     r.update(sp=x[4] / usd / (x[0] - x[1]), spu=x[4] / (x[0] - x[1])); r.pop('est', None)
-        elif r.get('out') and not r.get('hit') and not r.get('ln') and ((r.get('spu') and px.get('JOB') and px['JOB'] <= lvu(r)) or
-                                                   (not r.get('spu') and r.get('sp') and pn and pn <= level(r))):
+        elif r.get('out') and not r.get('hit') and not r.get('ln') and ((r.get('spu') and lo_usd and lo_usd <= lvu(r)) or
+                                                   (not r.get('spu') and r.get('sp') and pn and (pn <= level(r) or (usd and lo_usd and lo_usd / usd <= level(r))))):
             r['hit'] = True
             msgs.append(f"🎯 JOB IS AT YOUR BUY-BACK PRICE ({lcap(r)})\n"
                         f"Wallet: {name(k)}\n"
@@ -887,7 +895,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                         f"If you did not: buy JOB now with the {'USDC' if r.get('spu') else 'money'} from your sale.")
     if pend: set_lines(pend.pop())   # nothing was out before this run
     c15 = agg15(f5) if f5 else []
-    mc_now = px['JOB'] * JOB_SUP if px.get('JOB') else None
+    mc_now = lo_usd * JOB_SUP if lo_usd else None   # judged on the low since the last check
     for k in (0, 1):
         r = s['w'].get(str(k), {}); ln = r.get('ln')
         if not (r.get('out') and ln): continue
@@ -1201,19 +1209,6 @@ def main():
             elif mc < 0.75 * lv:
                 st['mc_fired'][k] = False
 
-    # 2b. downside lines, e.g. {"JOB": [1450000, 1150000]}: fire once when market cap falls to the line, re-arm 15% above it
-    for n, levels in cfg.get('below', {}).items():
-        p = px.get(n)
-        if p is None: continue
-        mc = p * SUP[n]
-        for lv in levels:
-            k = f'{n}:{lv}'
-            if mc <= lv and not st['below'].get(k):
-                st['below'][k] = True
-                al.append(f'🔻 {n} MARKET CAP DOWN TO ${mc/1e6:.2f}M (line ${lv/1e6:.2f}M).')
-            elif mc > 1.15 * lv:
-                st['below'][k] = False
-
     # 2c. crash check and new 7-day low, per coin, from 5-minute and hourly candles
     cr = cfg.get('crash', {'h1': -0.20, 'h4': -0.30})
     f5s = {}; h1s = {}; crashed = set()
@@ -1235,6 +1230,26 @@ def main():
                 al.append(f'📉 {n} NEW 7-DAY LOW: ${p*SUP[n]/1e6:.2f}M, under the week\'s low of ${lo*SUP[n]/1e6:.2f}M.')
             elif lo and p > 1.1 * lo:
                 st['low7'][n] = False
+
+    # 2b. downside lines, e.g. {"JOB": [1450000, 1150000]}: fire once when market cap falls to the line, re-arm 15% above it.
+    # The line is judged on the LOWEST price since the last check (5-minute candle lows), not only on the price at this
+    # moment: a dip that comes and goes between two checks still fires its line.
+    t_now = time.time(); since = max(600, min(3 * 3600, t_now - st.get('below_t', t_now) + 300))
+    for n, levels in cfg.get('below', {}).items():
+        p = px.get(n)
+        if p is None: continue
+        mc = p * SUP[n]
+        dip = min(([x[3] * SUP[n], x[0]] for x in (f5s.get(n) or []) if x[0] >= t_now - since and x[3]), default=None)
+        lo, lo_t = (dip[0], dip[1]) if dip and dip[0] < mc else (mc, None)
+        for lv in levels:
+            k = f'{n}:{lv}'
+            if lo <= lv and not st['below'].get(k):
+                st['below'][k] = True
+                al.append(f'🔻 {n} MARKET CAP DOWN TO ${mc/1e6:.2f}M (line ${lv/1e6:.2f}M).' if mc <= lv else
+                          f'🔻 {n} DIPPED TO ${lo/1e6:.2f}M at about {ct_hm(lo_t)} (line ${lv/1e6:.2f}M). Now ${mc/1e6:.2f}M.')
+            elif mc > 1.15 * lv:
+                st['below'][k] = False
+    st['below_t'] = round(t_now)
 
     # 3. rebalance (k = holdings ratio, never amounts)
     r = cfg.get('rebal')
