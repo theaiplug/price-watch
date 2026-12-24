@@ -714,9 +714,11 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     `cmds` = the texts the owner sent to the bot this run. A "lines ..." message (see lines_cmd) replaces the one
     buy-back price of the wallet that is out with the owner's own buy lines and chase line (market caps, kept in the
     sealed state only): a 🎯 card at each buy line, a 🟢 card when a finished 15 minutes closes above the chase line.
-    A wallet that sold for USDC/USDT and bought back only part (a quarter or more of its value is still dollars, read
-    with `cash`) stays "out" until the rest is used. The word "hold" in the message stops sell cards for the other
-    wallet meanwhile.
+    A wallet that sold for USDC/USDT and bought back only part stays "out" until the rest is used: while a quarter or
+    more of its value is still dollars (read with `cash`), or while it shows no dollars but holds far fewer coins than
+    it sold and its lines (or, without lines, its buy-back price) were not reached yet: the dollars then sit in a
+    resting order. "lines off" ends that wait. The word "hold" in the message stops sell cards for the other wallet
+    meanwhile.
     Returns (messages, the plan for the pair, read_ok); the texts are private: Telegram only, never printed. The plan
     (where each wallet stands and what it does next) is sent under every card and on a "holdings" request."""
     tc = cfg.get('trade') or {}
@@ -765,7 +767,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         elif not out_k:
             msgs.append("⚪ LINES NOT SET\nNo trading wallet is out right now. Send them again after a sale.")
         elif c.get('off'):
-            s['w'][str(out_k[0])].pop('ln', None)
+            s['w'][str(out_k[0])].pop('ln', None); s['w'][str(out_k[0])]['fin'] = 1   # and no more waiting on a part buy-back
             msgs.append(f"✅ LINES CLEARED\nWallet: {name(out_k[0])}")
         else:
             r = s['w'][str(out_k[0])]; nb = len(c['b'])
@@ -810,7 +812,16 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             ln = r.get('ln') or {}
             left = cash(ws[k]) if r.get('spu') else 0   # sold for USDC/USDT: are dollars from the sale still waiting?
             if left is None: continue   # dollars not read: decide next run
-            if left >= 1 and px.get('JOB') and left >= 0.25 * (left + b[k] * px['JOB']):
+            wait = left >= 1 and px.get('JOB') and left >= 0.25 * (left + b[k] * px['JOB'])
+            if not wait and r.get('spu') and r.get('sig') and not r.get('fin'):
+                # No dollars in the wallet. With its lines (or its buy-back price) not reached yet and far fewer coins
+                # than it sold, the rest sits in a resting order: still out.
+                still = (now - ln['ch'] < 1800 if ln.get('ch') else (len(ln['h']) < len(ln['b']) or not ln['b'])) if ln else not r.get('hit')
+                if still:
+                    x = tx(r['sig'], ws[k])
+                    if x is None and r.get('part'): continue   # chain not read: keep waiting, decide next run
+                    wait = bool(x) and x[0] >= DUST and b[k] < 0.6 * x[0]
+            if wait:
                 if not r.get('part'):   # bought back part: the rest of its dollars still wait at the next line
                     r['part'] = 1
                     msgs.append(f"✅ PART DONE: {name(k)} bought some JOB back\n"
@@ -854,7 +865,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                         f"If not: buy JOB now with {amt} {paid_of(r)} from your sale.")
         done = [x for x in c15[:-1] if x[0] + 900 > ln.get('t', 0)]   # 15-minute candles that closed after the lines were set
         if ln.get('c') and not ln.get('ch') and done and now - done[-1][0] < 2700 and done[-1][4] * JOB_SUP >= ln['c']:
-            ln['ch'] = 1
+            ln['ch'] = round(now)
             msgs.append(f"🟢 CHASE LINE: JOB closed above {fm(ln['c'])}\n"
                         f"Wallet: {name(k)}\n"
                         f"Buy JOB at market now with all the {paid_of(r)} it has left. Cancel its resting buys first.\n"
