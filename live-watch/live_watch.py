@@ -1672,6 +1672,16 @@ def brief(card):
     if h.startswith(('💰', '🛒', '⚖️ REBALANCE', '🚀 JOB PUMP MODE ON')) and '). ' in h:
         what, do = h.split('). ', 1)
         return what + ')', do[0].lower() + do[1:], None
+    m = re.match(r'(?:🔻|🟢|⚠️) (\w+) (STALLING|QUIET BOTTOM\?|BOUNCE ON VOLUME)', h)
+    if m:   # a buying/selling-pressure signal: what the price did in plain words, then what the test of past cases found
+        odds = g(r'(?:Test|Weak signal): ([^\n]+?)\.?(?: Buy back in pieces\.)?$')
+        r = re.search(r'\(([\d.]+)x normal\)\. Low (\$[\d.]+M) at ([\d:]+ [AP]M), now (\$[\d.]+M)', card)
+        if m[2] == 'BOUNCE ON VOLUME' and r:
+            what = f"⚠️ {m[1]} bounced off its low on heavy buying: {r[2]} at {r[3]} → {r[4]} now ({r[1]}x normal volume)"
+        else:
+            what = (f"🔻 {m[1]} is stalling: buying has dropped" if m[2] == 'STALLING' else f"🟢 {m[1]} may have found a quiet bottom: selling has dropped"
+                    if m[2] == 'QUIET BOTTOM?' else h) + (' · ' + L[1][0].lower() + L[1][1:] if len(L) > 1 else '')
+        return what + (f"\n📊 Past cases like this: {odds}" if odds else ''), '', None
     if len(L) > 1 and len(L[1]) <= 80 and not L[1].startswith(('Test:', 'Why:')): h += ' · ' + L[1][0].lower() + L[1][1:]
     return (h if len(h) <= 170 else h.split('. ')[0] + '.'), '', None
 
