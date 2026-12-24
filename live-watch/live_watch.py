@@ -418,6 +418,93 @@ def lines_cmd(text):
         return {'bad': True}
     return {'b': sorted(vals, reverse=True), 'c': chase, 'hold': bool(re.search(r'\bhold\b', rest))}
 
+def alert_cmd(text):
+    """The owner's own alert lines, sent to the bot as market caps: "alert 2000000" (JOB), "alert chump 1500000",
+    several in one message ("alert 2000000 1800000"); "2.0m" and "2000k" are read too. "alerts" lists them.
+    "alert off" clears them all (or one coin's: "alert chump off"); "alert off 2000000" removes one line.
+    Returns None (not an alert message), {'list': True}, {'bad': True}, {'coin': 'JOB'|'CHUMP'|None, 'off': [caps]}
+    (an empty list = all) or {'coin': 'JOB'|'CHUMP', 'caps': [...]}."""
+    t = text.strip().lower().lstrip('/').split('@')[0]
+    m = re.match(r'alerts?\b(.*)$', t, re.S)
+    if not m: return None
+    rest = m.group(1)
+    if rest.strip() in ('', 'list', 'show'): return {'list': True}
+    named = 'CHUMP' if re.search(r'\bchump\b', rest) else 'JOB' if re.search(r'\bjob\b', rest) else None
+    num = lambda a, u: float(a.replace(',', '')) * {'m': 1e6, 'k': 1e3, '': 1}[u]
+    try:
+        vals = [num(a, u) for a, u in re.findall(r'(\d[\d,]*(?:\.\d+)?)\s*([mk]?)\b', rest)]
+    except ValueError:
+        return {'bad': True}
+    if any(not 2e4 <= v <= 1e11 for v in vals) or len(vals) > 6: return {'bad': True}
+    if re.search(r'\b(off|clear|none|remove|delete|stop)\b', rest): return {'coin': named, 'off': vals}
+    if not vals: return {'bad': True}
+    return {'coin': named or 'JOB', 'caps': vals}
+
+def _oa_key(cfg):
+    return hashlib.sha256(('owner-alerts|' + json.dumps(cfg.get('mine') or cfg, sort_keys=True, separators=(',', ':'))).encode()).digest()
+
+def owner_alerts(cfg, st, px, f5s, cmds, now, since=600):
+    """The owner's own alert lines, set by messages to the bot (see alert_cmd) and kept sealed in the saved state, so
+    neither the repo, the log nor the public cache shows a level. A line set above the price fires when the coin RISES
+    to it, a line set under the price when it DROPS to it; it is judged on the highest and lowest price since the last
+    check (5-minute candles that began after the line was set), so a short spike or dip still fires it. A line that
+    fired arms again once the price is 5% away from it on the side it started from.
+    Returns (private messages, what the owner's message did or None, how many lines are kept)."""
+    key = _oa_key(cfg); s = unseal(st.get('oa') or '', key) or {'v': 1, 'L': {}}
+    L = s.setdefault('L', {}); msgs = []; did = None
+    fm = lambda mc: f'${mc/1e6:.3f}M'
+    mcs = {n: (px[n] * SUP[n] if px.get(n) else None) for n in ('JOB', 'CHUMP')}
+    how = lambda x: 'on a drop' if x['d'] == 'down' else 'on a rise'
+    show = lambda: '\n'.join(f"{n}: " + (', '.join(f"{fm(x['c'])} ({how(x)})" for x in sorted(L.get(n) or [], key=lambda x: -x['c'])) or 'none')
+                             for n in ('JOB', 'CHUMP'))
+    for c in [x for x in (alert_cmd(t) for t in (cmds or [])) if x]:
+        if c.get('bad'):
+            did = 'not set'
+            msgs.append("⚪ ALERT NOT SET: I could not read it\n"
+                        "Send a market cap like this: ⟦alert 2000000⟧ (JOB) or ⟦alert chump 1500000⟧\n"
+                        "⟦alerts⟧ lists your lines. ⟦alert off⟧ clears them.")
+        elif c.get('list'):
+            did = 'list'; msgs.append('🔔 YOUR ALERT LINES\n' + show())
+        elif 'off' in c:
+            did = 'off'
+            for n in ([c['coin']] if c['coin'] else ['JOB', 'CHUMP']):
+                L[n] = [x for x in L.get(n) or [] if c['off'] and not any(abs(x['c'] / v - 1) <= 0.002 for v in c['off'])]
+            msgs.append('✅ ALERT LINES ' + ('REMOVED' if c['off'] else 'CLEARED') + '\nYour lines now:\n' + show())
+        else:
+            n = c['coin']
+            if not mcs.get(n):
+                did = 'not set'
+                msgs.append("⚪ ALERT NOT SET this time\nI could not read the price. Send the same message again in a few minutes."); continue
+            cur = [x for x in L.get(n) or [] if not any(abs(x['c'] / v - 1) <= 0.002 for v in c['caps'])]
+            cur += [{'c': v, 'd': 'down' if mcs[n] > v else 'up', 'f': 0, 't': round(now)} for v in c['caps']]
+            L[n] = cur[-10:]
+            did = 'set'
+            msgs.append('✅ ALERT SET\n'
+                        + '\n'.join(f"{n} {fm(v)}: I will tell you when it {'drops' if mcs[n] > v else 'rises'} to it. It is {fm(mcs[n])} now." for v in c['caps'])
+                        + '\nYour lines now:\n' + show())
+    for n in ('JOB', 'CHUMP'):
+        mc = mcs.get(n)
+        if not mc: continue
+        for x in L.get(n) or []:
+            cs = [y for y in (f5s.get(n) or []) if y[0] >= max(now - since, x.get('t', 0))]
+            lo = min(([y[3] * SUP[n], y[0]] for y in cs if y[3]), default=None); hi = max(([y[2] * SUP[n], y[0]] for y in cs if y[2]), default=None)
+            if x['d'] == 'down':
+                low, at = (lo[0], lo[1]) if lo and lo[0] < mc else (mc, None)
+                if low <= x['c'] and not x.get('f'):
+                    x['f'] = 1
+                    msgs.append(f"🔔 YOUR ALERT: {n} dropped to {fm(x['c'])}\n"
+                                + (f"Low {fm(low)} at about {ct_hm(at)}. Now {fm(mc)}." if at and mc > x['c'] else f"Now {fm(mc)}."))
+                elif x.get('f') and mc >= 1.05 * x['c']: x['f'] = 0
+            else:
+                high, at = (hi[0], hi[1]) if hi and hi[0] > mc else (mc, None)
+                if high >= x['c'] and not x.get('f'):
+                    x['f'] = 1
+                    msgs.append(f"🔔 YOUR ALERT: {n} rose to {fm(x['c'])}\n"
+                                + (f"High {fm(high)} at about {ct_hm(at)}. Now {fm(mc)}." if at and mc < x['c'] else f"Now {fm(mc)}."))
+                elif x.get('f') and mc <= 0.95 * x['c']: x['f'] = 0
+    st['oa'] = seal(s, key)
+    return msgs, did, sum(len(v or []) for v in L.values())
+
 def levels_line(cfg, st, px):
     """Where each coin sits against the next sell alert and any armed buy-back alert (levels only, no amounts)."""
     out = []
@@ -1492,6 +1579,14 @@ def main():
     tw_msgs, tw_status = [], None
     reqs = owner_requests()   # read before the tracker: a "lines ..." message sets the buy lines of the wallet that is out
     lines_asked = any(lines_cmd(t) for t in reqs or [])
+    alert_asked = any(alert_cmd(t) for t in reqs or [])
+    oa_msgs = []
+    try:   # the owner's own alert lines (private; the log shows only how many there are)
+        oa_msgs, oa_did, oa_n = owner_alerts(cfg, st, px, f5s, reqs, now, since)
+        print(json.dumps({'owner_alert_lines': oa_n, 'alert_message': oa_did}))
+    except Exception as e:
+        print('owner alerts failed', type(e).__name__)
+        if alert_asked: oa_msgs = ["⚪ ALERT NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
     try:
         dump = None
         if ((cfg.get('trade') or {}).get('dump') or {}).get('on', True) is not False:
@@ -1509,11 +1604,11 @@ def main():
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al)}))
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
-    other = bool(reqs) and not asked and not lines_asked
+    other = bool(reqs) and not asked and not lines_asked and not alert_asked
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or oa_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
@@ -1533,13 +1628,14 @@ def main():
     if daily:
         st['plan_day'] = day; json.dump(st, open(SF, 'w'))
     tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
-    if al or tw_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
-        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + tw_msgs + ([tw_status] if tw_msgs else []) if x) or None)
+    if al or tw_msgs or oa_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
+        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + oa_msgs + tw_msgs + ([tw_status] if tw_msgs else []) if x) or None)
     if asked:
         send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
     elif other:
-        send([f'🕐 {ct_now()}', 'Send "holdings" and I will reply with your CHUMP and JOB totals, their value, and where each coin sits against your levels. Replies take up to 5 minutes.'])
+        send([f'🕐 {ct_now()}', 'Send "holdings" and I will reply with your CHUMP and JOB totals, their value, and where each coin sits against your levels. '
+                                   'Send "alert" and a market cap (like alert 2000000) to set your own JOB alert line; "alerts" lists them. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
         tip = (f"Buy-back prices will be tap-to-copy, like this (JOB in SOL now): ⟦{sig4(float(PAIR['JOB']['priceNative']))}⟧"
                if tw_status and PAIR.get('JOB') else None)
