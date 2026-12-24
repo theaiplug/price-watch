@@ -29,7 +29,8 @@ Alerts:
                           the wallet is then followed and a message goes out when it buys again, sells a
                           quarter or more, or is out (see big_buyers)
 
-Every Telegram message starts with the time, then the owner's holdings and market caps, then the alerts.
+Every Telegram message starts with the time, then the owner's holdings (the two coins, then the cash in the same
+wallets: USDC, SOL, ETH) and market caps, then the alerts.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
 this repo. No coin amounts are stored anywhere. State lives in state.json (kept between runs by actions/cache).
@@ -203,6 +204,61 @@ def push_confirm(ps, ok, now, wait=240):
     held = now - ps['t0']
     return held if held >= wait else None
 
+TW_LV = {}   # trading wallet -> its buy-back price in dollars a coin, set by trade_check for this run only (memory)
+
+def my_cash(cfg, px):
+    """What the owner's wallets hold besides the two coins, i.e. what there is to buy with: USDC/USDT and SOL (plus
+    wrapped SOL) in the "mine" JOB wallets, ETH (plus wrapped ETH) in the "mine" CHUMP wallets. Read live; private
+    text, never logged or saved. Token look-alikes are not counted: only the real USDC and USDT mints and the pool's
+    own wrapped-ETH contract. Returns (text, dollars) or None when nothing could be read."""
+    mine = cfg.get('mine') or {}; tc = cfg.get('trade') or {}
+    nm = dict(zip(tc.get('wallets') or [], [str(x) for x in tc.get('names') or []]))
+    lab = lambda w: nm.get(w) or f'{w[:4]}…{w[-4:]}'
+    parts, usd_all, ok = [], 0.0, False
+    try:   # Solana side
+        ws = mine.get('JOB') or []
+        pj = PAIR.get('JOB') or {}; solusd = float(pj['priceUsd']) / float(pj['priceNative']) if pj.get('priceNative') else None
+        sol = 0.0; stable = []
+        if ws:
+            r, good = sol_rpc('getMultipleAccounts', [ws, {'encoding': 'base64', 'dataSlice': {'offset': 0, 'length': 0}}])
+            if not good or r is None: raise RuntimeError('read failed')
+            sol += sum((a or {}).get('lamports', 0) for a in r['value']) / 1e9
+            for w in ws:
+                r, good = sol_rpc('getTokenAccountsByOwner', [w, {'programId': 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'}, {'encoding': 'jsonParsed'}])
+                if not good or r is None: raise RuntimeError('read failed')
+                st_ = {}
+                for a in r['value']:
+                    i = a['account']['data']['parsed']['info']; v = float(i['tokenAmount']['uiAmount'] or 0)
+                    if i['mint'] in STABLE: k_ = 'USDC' if i['mint'] == STABLE[0] else 'USDT'; st_[k_] = st_.get(k_, 0.0) + v
+                    elif i['mint'] == WSOL: sol += v
+                stable += [(w, v, k_) for k_, v in st_.items() if v >= 1]
+            ok = True
+            for w, v, kind in stable:
+                p = TW_LV.get(w) or px.get('JOB')
+                buys = f" = about {v * (1 - COST['JOB']) / p / 1e6:.2f}M JOB at {'your buy-back price' if TW_LV.get(w) else 'the price now'}" if p else ''
+                parts.append(f"${v:,.0f} {kind} in {lab(w)}{buys}"); usd_all += v
+            if sol >= 0.01:
+                parts.append(f"{sol:.2f} SOL" + (f" (${sol * solusd:,.0f})" if solusd else '')); usd_all += sol * (solusd or 0)
+    except Exception:
+        pass
+    try:   # Robinhood Chain side
+        ws = mine.get('CHUMP') or []
+        pc = PAIR.get('CHUMP') or {}; ethusd = float(pc['priceUsd']) / float(pc['priceNative']) if pc.get('priceNative') else None
+        weth = ((pc.get('quoteToken') or {}).get('address') or '').lower()
+        if ws:
+            body = [{'jsonrpc': '2.0', 'id': j, 'method': 'eth_getBalance', 'params': [w, 'latest']} for j, w in enumerate(ws)]
+            if weth: body += [{'jsonrpc': '2.0', 'id': 100 + j, 'method': 'eth_call', 'params': [{'to': weth, 'data': '0x70a08231' + '0' * 24 + w[2:].lower()}, 'latest']} for j, w in enumerate(ws)]
+            d = rh(body)
+            if not isinstance(d, list) or len(d) != len(body): raise RuntimeError('read failed')
+            eth = sum(int(x['result'], 16) for x in d) / 1e18
+            ok = True
+            if ethusd and eth * ethusd >= 1:
+                parts.append(f"{eth:.4f} ETH (${eth * ethusd:,.0f})"); usd_all += eth * ethusd
+    except Exception:
+        pass
+    if not ok: return None
+    return ('💵 Cash to buy with: ' + (' · '.join(parts) if parts else 'none'), usd_all)
+
 def my_holdings(cfg, px, amts=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
     Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved."""
@@ -245,7 +301,11 @@ def my_holdings(cfg, px, amts=None):
     both = len(out) > 1
     if missed: out.append(' and '.join(missed) + ' balance not read this time')
     caps = ' · '.join(f"{n} ${px[n]*SUP[n]/1e6:.2f}M" for n in ('CHUMP', 'JOB') if px.get(n))
-    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '')
+    cash = my_cash(cfg, px) if cfg.get('cash', True) is not False else None
+    cline = ''
+    if cash:
+        cline = '\n' + cash[0] + (f" · coins + cash ${total + cash[1]:,.0f}" if not missed and cash[1] >= 1 else '')
+    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + cline
             + (f'\n📊 Market cap now: {caps}' if caps else ''))
 
 COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
@@ -763,9 +823,12 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     # The plan for the pair, in one place: where each wallet stands and what it does next. It goes under every card.
     sold_at = lambda r: mcu(r['spu'] / (1 - cost)) if r.get('spu') else cap(r['sp'] / (1 - cost))
     outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
-    parts = []
+    parts = []; TW_LV.clear()
     for k in (0, 1):
         r = s['w'].get(str(k), {})
+        if r.get('out') and r.get('sp') and not go_on:
+            lv = lvu(r) if r.get('spu') else (level(r) * usd if usd else None)
+            if lv: TW_LV[ws[k]] = lv
         if r.get('out'):
             parts.append(f"• {name(k)}: SOLD" + (f" at {sold_at(r)}. " if r.get('sp') else f" at {ct_hm(r['t'])}. ")
                          + ('GO is on: buy back at market now.' if go_on else f"Buys back at {lcap(r)}." if r.get('sp') else 'No buy-back price read.'))
