@@ -259,9 +259,11 @@ def my_cash(cfg, px):
     if not ok: return None
     return ('💵 Cash to buy with: ' + (' · '.join(parts) if parts else 'none'), usd_all)
 
-def my_holdings(cfg, px, amts=None):
+def my_holdings(cfg, px, amts=None, resting=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
-    Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved."""
+    Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved.
+    `resting` = [(wallet label, JOB coins)] for coins that sit in a resting sell order: they are not in any wallet, so
+    they get a line of their own and a total that counts them, or the coin total would look as if it had dropped."""
     mine = cfg.get('mine') or {}
     out, total = [], 0.0
     try:
@@ -305,7 +307,13 @@ def my_holdings(cfg, px, amts=None):
     cline = ''
     if cash:
         cline = '\n' + cash[0] + (f" · coins + cash ${total + cash[1]:,.0f}" if not missed and cash[1] >= 1 else '')
-    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + cline
+    rline = allin = ''
+    if resting and px.get('JOB'):
+        rt = sum(c for _, c in resting); rusd = rt * px['JOB']
+        rline = (f"\n📦 In your sell orders, not counted above: {rt/1e6:.3f}M JOB (${rusd:,.0f}): "
+                 + ' · '.join(f"{n} {c/1e6:.3f}M" for n, c in resting))
+        if not missed: allin = f"\n🧮 Everything together: ${total + rusd + (cash[1] if cash else 0):,.0f}"
+    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + rline + cline + allin
             + (f'\n📊 Market cap now: {caps}' if caps else ''))
 
 COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
@@ -1174,6 +1182,21 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             'Next: a 🔴 SELL NOW card names ONE wallet. The other sells only if JOB goes higher after that.')
     return msgs, '📋 YOUR TWO TRADING WALLETS\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
 
+def resting_orders(cfg, st, tx=job_tx):
+    """The trading wallets whose JOB sits in a resting sell order, as [(label, coins)]: from the tracker's sealed notes
+    and the transaction that moved the coins out. Private: used only in the owner's holdings text, never printed."""
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
+    if len(ws) < 2: return []
+    w = (unseal(st.get('tw') or '', _tw_key(cfg)) or {}).get('w') or {}
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    out = []
+    for k in (0, 1):
+        r = w.get(str(k)) or {}
+        if not (r.get('out') and r.get('rest') and r.get('sig')): continue
+        x = tx(r['sig'], ws[k])
+        if x and x[0] - x[1] > 0: out.append((names[k] if len(names) == 2 and names[k] else f'wallet {k+1}', x[0] - x[1]))
+    return out
+
 # ---- Order keeper: the price a resting sell order should stand at ---------------------------------------------------
 def order_cmd(text):
     """A message to the bot about a resting sell order: "sell order <wallet name> <percent>" = that wallet's sell order
@@ -1771,7 +1794,12 @@ def main():
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    hold = my_holdings(cfg, px, amts) if (al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine') else None
+    need_hold = bool((al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
+    rest_o = []
+    if need_hold:
+        try: rest_o = resting_orders(cfg, st)   # coins inside resting sell orders (private)
+        except Exception: rest_o = []
+    hold = my_holdings(cfg, px, amts, rest_o) if need_hold else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
