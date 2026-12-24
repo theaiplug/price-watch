@@ -23,6 +23,8 @@ Alerts:
                           buy-back price once a sale is seen, when that price is reached, and when the wallet is
                           back in JOB (see trade_check)
 
+  - JOB GO                 private card for the two trading wallets when the push-batch alert fires while JOB is low:
+                          a wallet that is out buys back at market, and no sell card follows for 24 hours (see go_eval)
   - JOB BIG BUY / BIG BUYER SOLD   one wallet outside every watched list buys $2,000+ of JOB in a single trade;
                           the wallet is then followed and a message goes out when it buys again, sells a
                           quarter or more, or is out (see big_buyers)
@@ -487,6 +489,30 @@ def slice_note(cfg, st, px, amts, n, kind):
                    + ('.' if d >= 8 else ' (the test bought back at 8%+ under).'))
     return '\n'.join(out) or None
 
+def fresh_wallet(w, hours=72):
+    """True when the wallet's first transaction is under `hours` old (a newly made wallet), False when it is older
+    or already has 1,000+ transactions (a busy bot, not a wallet that was just funded), None when not read."""
+    r, ok = sol_rpc('getSignaturesForAddress', [w, {'limit': 1000}], tries=2)
+    if not ok or r is None: return None
+    ts = [x.get('blockTime') or 0 for x in r]
+    if not ts: return True
+    if min(ts) < time.time() - hours * 3600: return False
+    return len(r) < 1000
+
+def go_eval(push_n, fresh, p, h1, gc):
+    """GO = the push-batch alert fired this run (several new wallets buying JOB and only buying, confirmed on a second
+    check), at least `min_fresh` (3) of those wallets are newly made (first transaction under 3 days old; a wallet
+    whose age could not be read counts as new), and JOB is still low: market cap under `max_mcap` ($2.5M) and not
+    already up `max_up` (35%) or more on the price 24 hours ago. In the past, batch buying by newly funded wallets
+    that began low after a flat or down day was the start of a run; the same buying after a big rise was not, and a
+    batch of old wallets was a false alarm. WATCH_CONFIG "trade": {"go": {"on": false | "min_fresh" | "max_mcap" |
+    "max_up" | "hold_h"}}. Returns {'n': wallets, 'fresh': newly made ones} or None."""
+    if not push_n or not p or gc.get('on', True) is False: return None
+    if fresh < min(push_n, gc.get('min_fresh', 3)): return None
+    if p * JOB_SUP >= gc.get('max_mcap', 2500000): return None
+    if h1 and len(h1) >= 26 and h1[-25][4] and p / h1[-25][4] - 1 >= gc.get('max_up', 0.35): return None
+    return {'n': push_n, 'fresh': fresh}
+
 # ---- Two-wallet JOB trade tracker --------------------------------------------------------------------------------
 SOL_RPC = os.environ.get('SOL_RPC', 'https://api.mainnet-beta.solana.com')
 WSOL = 'So11111111111111111111111111111111111111112'
@@ -573,7 +599,7 @@ def sig4(x):
     """A small number with four meaningful digits and no exponent, e.g. 0.00001672."""
     return f'{x:.{max(0, 3 - int(math.floor(math.log10(abs(x)))))}f}' if x else '0'
 
-def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx, dump=None):
+def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_out, tx=job_tx, dump=None, go=None):
     """Private notes for two JOB trading wallets: on a JOB STALLING alert, which wallet sells; once a sale is seen,
     the buy-back price (`back` under the market price at the sale); when that price is reached; and when the wallet
     holds JOB again. The second wallet sells only on a later alert at or above the first one's sale while that one is out.
@@ -587,6 +613,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     and with the other wallet out it is sent only when JOB is above that wallet's sale.
     "trade": {"dump": {"on": false}} turns it off. A sale paid in USDC/USDT is read in dollars. Every card says what
     to do, which wallet, and one number: the buy-back level is given as a market cap.
+    `go` (from go_eval: the push-batch buying started while JOB is low) sends a 🟢 GO card: a wallet that is out buys
+    back at market at once; and for "trade": {"go": {"hold_h": 24}} hours after it no sell card is sent.
     Returns (messages, the plan for the pair, read_ok); the texts are private: Telegram only, never printed. The plan
     (where each wallet stands and what it does next) is sent under every card and on a "holdings" request."""
     tc = cfg.get('trade') or {}
@@ -671,6 +699,25 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                         f"Wallet: {name(k)}\n"
                         "If you placed the order: nothing to do.\n"
                         f"If you did not: buy JOB now with the {'USDC' if r.get('spu') else 'money'} from your sale.")
+    gcf = tc.get('go') or {}; hold_s = gcf.get('hold_h', 24) * 3600
+    if go and gcf.get('on', True) is not False:
+        s['go_t'] = round(now)
+        outs_now = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
+        why = (f"No 🔴 sell cards for the next {gcf.get('hold_h', 24):g} hours.\n"
+               f"Why: {go['n']} wallets are buying JOB and only buying, {go['fresh']} of them newly made. Past runs started this way.")
+        for k in outs_now:
+            r = s['w'][str(k)]
+            paid = 'USDC' if r.get('spu') else 'money' if r.get('est') or not r.get('sp') else 'SOL'
+            msgs.append("🟢 GO: BUY BACK NOW\n"
+                        f"Wallet: {name(k)}\n"
+                        f"Buy JOB at market with all the {paid} from your sale. Cancel its limit order first.\n"
+                        f"{why}")
+        if not outs_now:
+            msgs.append("🟢 GO: HOLD YOUR JOB\n"
+                        "Both trading wallets are in JOB. Nothing to buy.\n"
+                        f"{why}")
+    go_on = bool(s.get('go_t')) and now - s['go_t'] < hold_s   # after a GO: no sell cards for a while
+    if go_on: dump = None; fired = [x for x in fired if x != ('JOB', 'sell')]
     dcard = None   # the wallet told to sell on a bounce in a downtrend (this run)
     dcf = tc.get('dump') or {}
     if dump and tc.get('wallets') and dcf.get('on', True) is not False:
@@ -720,15 +767,19 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     for k in (0, 1):
         r = s['w'].get(str(k), {})
         if r.get('out'):
-            parts.append(f"• {name(k)}: SOLD" + (f" at {sold_at(r)}. Buys back at {lcap(r)}." if r.get('sp') else f" at {ct_hm(r['t'])}. No buy-back price read."))
+            parts.append(f"• {name(k)}: SOLD" + (f" at {sold_at(r)}. " if r.get('sp') else f" at {ct_hm(r['t'])}. ")
+                         + ('GO is on: buy back at market now.' if go_on else f"Buys back at {lcap(r)}." if r.get('sp') else 'No buy-back price read.'))
         elif b[k] is None:
             parts.append(f"• {name(k)}: not read this time.")
+        elif go_on:
+            parts.append(f"• {name(k)}: HOLDING.")
         elif len(outs) == 1:
             o = s['w'][str(outs[0])]
             parts.append(f"• {name(k)}: HOLDING. Sells next, only if JOB is above " + (f"{sold_at(o)}." if o.get('sp') else 'the other sale.'))
         else:
             parts.append(f"• {name(k)}: HOLDING.")
-    todo = ('Nothing to sell. Each one buys back at its own price.' if len(outs) == 2 else
+    todo = (f"GO is on until {ct_day(s['go_t'] + hold_s)}: no sell cards. A wallet that is out buys back at market." if go_on else
+            'Nothing to sell. Each one buys back at its own price.' if len(outs) == 2 else
             'One at a time: the wallet that sold waits for its buy-back; the other sells only higher, on a 🔴 card.' if outs else
             'Next: a 🔴 SELL NOW card names ONE wallet. The other sells only if JOB goes higher after that.')
     return msgs, '📋 YOUR TWO TRADING WALLETS\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
@@ -995,7 +1046,7 @@ def main():
     # 6. JOB bot flow: net buying/selling by watched wallet groups over the last ~15 minutes of trades.
     #    Wallet lists come from WATCH_CONFIG "bots" (never this repo), e.g.
     #    {"bots": {"outside": [...], "team": [...]}, "bot_alert": {"outside": 500000, "team": 300000, "mins": 15}}
-    bots = cfg.get('bots') or {}
+    bots = cfg.get('bots') or {}; push_n = push_fresh = 0
     if bots:
         ba = cfg.get('bot_alert', {}); mins = ba.get('mins', 15)
         net, pool, _ = GTP['JOB']
@@ -1075,8 +1126,11 @@ def main():
                                 len(batch) >= pc.get('min_wallets', 5) and bnet >= pc.get('min_total', 1500000),
                                 time.time(), pc.get('confirm_min', 4) * 60)
             if held is not None and time.time() - st['bot_t'].get('push', 0) >= 60 * 60:
-                st['bot_t']['push'] = time.time()
-                al.append(f"🚀 JOB PUSH BATCH? {len(batch)} new wallets bought only, {bnet/1e6:.2f}M JOB "
+                st['bot_t']['push'] = time.time(); push_n = len(batch)
+                ages = [fresh_wallet(w) for w, _ in sorted(batch, key=lambda b: -b[1][0])[:12]]
+                push_fresh = sum(1 for a in ages if a is not False) + max(0, len(batch) - 12)   # unread counts as new
+                made = sum(1 for a in ages if a)
+                al.append(f"🚀 JOB PUSH BATCH? {len(batch)} new wallets ({made} made in the last 3 days) bought only, {bnet/1e6:.2f}M JOB "
                           f"(${sum(x[3] for _, x in batch):,.0f}) in the last {cover:.0f} min = "
                           f"{100*bnet/max(allbuy,1):.0f}% of net buying, and still buying only {held/60:.0f} min after the first check. "
                           f"JOB ${jm:.2f}M. Wallets: {', '.join(w[:6] for w, _ in sorted(batch, key=lambda b: -b[1][0])[:8])}.")
@@ -1186,7 +1240,9 @@ def main():
         if ((cfg.get('trade') or {}).get('dump') or {}).get('on', True) is not False:
             dump = dump_eval(agg15(f5s.get('JOB')), h1s.get('JOB'), st.setdefault('dump', {}), (cfg.get('trade') or {}).get('dump') or {}, now)
             print(json.dumps({'dump_bounce': bool(dump)}))   # market fact only: says nothing about any wallet
-        tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump)
+        go = go_eval(push_n, push_fresh, px.get('JOB'), h1s.get('JOB'), (cfg.get('trade') or {}).get('go') or {})
+        print(json.dumps({'go': bool(go)}))   # market fact only
+        tw_msgs, tw_status, tw_read = trade_check(cfg, st, px, f5s.get('JOB'), fired, al, now, dump=dump, go=go)
         print(json.dumps({'trade_tracker': 'off' if tw_read is None else 'on', 'wallets_read': tw_read}))
     except Exception as e:
         print('trade check failed', type(e).__name__)
