@@ -23,6 +23,10 @@ Alerts:
                           buy-back price once a sale is seen, when that price is reached, and when the wallet is
                           back in JOB (see trade_check)
 
+  - JOB BIG BUY / BIG BUYER SOLD   one wallet outside every watched list buys $2,000+ of JOB in a single trade;
+                          the wallet is then followed and a message goes out when it buys again, sells a
+                          quarter or more, or is out (see big_buyers)
+
 Every Telegram message starts with the time, then the owner's holdings and market caps, then the alerts.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
@@ -583,7 +587,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     and with the other wallet out it is sent only when JOB is above that wallet's sale.
     "trade": {"dump": {"on": false}} turns it off. A sale paid in USDC/USDT is read in dollars. Every card says what
     to do, which wallet, and one number: the buy-back level is given as a market cap.
-    Returns (messages, status line, read_ok); the texts are private: Telegram only, never printed."""
+    Returns (messages, the plan for the pair, read_ok); the texts are private: Telegram only, never printed. The plan
+    (where each wallet stands and what it does next) is sent under every card and on a "holdings" request."""
     tc = cfg.get('trade') or {}
     mine = (cfg.get('mine') or {}).get('JOB') or []
     if tc.get('on', True) is False or not (tc.get('wallets') or len(mine) >= 3): return [], None, None
@@ -708,14 +713,146 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                         f"{do[1]}{until}\n"
                         "Why: JOB ran up and is stalling.")
     st['tw'] = seal(s, key)
-    parts, any_out = [], False
+    # The plan for the pair, in one place: where each wallet stands and what it does next. It goes under every card.
+    sold_at = lambda r: mcu(r['spu'] / (1 - cost)) if r.get('spu') else cap(r['sp'] / (1 - cost))
+    outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
+    parts = []
     for k in (0, 1):
-        r = s['w'].get(str(k), {}); any_out = any_out or bool(r.get('out'))
-        parts.append(f"• {name(k)}: " + ('not read this time' if b[k] is None and not r.get('out') else
-                     (f"out since {ct_hm(r['t'])}" + (f", buy-back order at {lcap(r)}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
-    todo = ('Waiting for JOB to fall to your buy-back price. Nothing else to do.' if any_out
-            else 'Nothing to do now. I send a 🔴 SELL NOW card when it is time.')
-    return msgs, '💱 Trading wallets\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
+        r = s['w'].get(str(k), {})
+        if r.get('out'):
+            parts.append(f"• {name(k)}: SOLD" + (f" at {sold_at(r)}. Buys back at {lcap(r)}." if r.get('sp') else f" at {ct_hm(r['t'])}. No buy-back price read."))
+        elif b[k] is None:
+            parts.append(f"• {name(k)}: not read this time.")
+        elif len(outs) == 1:
+            o = s['w'][str(outs[0])]
+            parts.append(f"• {name(k)}: HOLDING. Sells next, only if JOB is above " + (f"{sold_at(o)}." if o.get('sp') else 'the other sale.'))
+        else:
+            parts.append(f"• {name(k)}: HOLDING.")
+    todo = ('Nothing to sell. Each one buys back at its own price.' if len(outs) == 2 else
+            'One at a time: the wallet that sold waits for its buy-back; the other sells only higher, on a 🔴 card.' if outs else
+            'Next: a 🔴 SELL NOW card names ONE wallet. The other sells only if JOB goes higher after that.')
+    return msgs, '📋 YOUR TWO TRADING WALLETS\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
+
+# ---- Big JOB buyers -----------------------------------------------------------------------------------------------
+def big_feed(min_usd):
+    """Public JOB pool trades of min_usd or more, newest first (GeckoTerminal). None when not read."""
+    net, pool, _ = GTP['JOB']
+    d = get(f'https://api.geckoterminal.com/api/v2/networks/{net}/pools/{pool}/trades?trade_volume_in_usd_greater_than={min_usd:.0f}', tries=3)
+    try:
+        return [x['attributes'] for x in d['data']]
+    except Exception:
+        return None
+
+def job_recv(sig):
+    """Who ended up with the JOB in one pool buy: (wallet, JOB gained, JOB it held before). The sender shown in the
+    trade feed can be a relayer, so the wallet is read from the transaction itself. None when it could not be read;
+    () when the transaction failed or nobody gained JOB."""
+    t, ok = sol_rpc('getTransaction', [sig, {'encoding': 'jsonParsed', 'maxSupportedTransactionVersion': 1, 'commitment': 'confirmed'}])
+    if not ok or not t or not t.get('meta'): return None
+    m = t['meta']
+    if m.get('err'): return ()
+    mint, pool = GTP['JOB'][2], GTP['JOB'][1]; pre, post = {}, {}
+    for k, d in (('preTokenBalances', pre), ('postTokenBalances', post)):
+        for b in m.get(k) or []:
+            if b.get('mint') == mint and b.get('owner'):
+                d[b['owner']] = d.get(b['owner'], 0.0) + float(b['uiTokenAmount']['uiAmount'] or 0)
+    ch = {o: post.get(o, 0.0) - pre.get(o, 0.0) for o in set(pre) | set(post) if o != pool}
+    if not ch: return ()
+    w = max(ch, key=ch.get)
+    return (w, ch[w], pre.get(w, 0.0)) if ch[w] > 0 else ()
+
+def _bb_key(cfg):
+    return hashlib.sha256(('big-buyers|' + json.dumps(cfg.get('mine') or cfg, sort_keys=True, separators=(',', ':'))).encode()).digest()
+
+def ct_day(ts):
+    """'Dec 23 9:29 PM' in Central for a unix time."""
+    off = 5 if ct_now().endswith('CDT') else 6
+    g = time.gmtime(ts - off * 3600)
+    return time.strftime('%b ', g) + str(g.tm_mday) + ' ' + time.strftime('%I:%M %p', g).lstrip('0')
+
+def big_buyers(cfg, st, px, al, now, feed=big_feed, recv=job_recv, bal=job_bal, last_out=last_job_out):
+    """One wallet outside every watched list buying a lot of JOB in a single trade, and what it does afterwards.
+    WATCH_CONFIG "big_buyers" is optional: {"on": false} turns it off; "min_usd" (2000) is the size of one buy;
+    "sell_pct" (0.25) is the fall in the wallet's JOB that counts as selling; "days" (14) and "max" (12) bound the list.
+    The first run only starts following the buyers of the last 24 hours, without a message for each.
+    The followed wallets belong to other people; the list is kept sealed in the state (no address in the clear), the
+    owner's own wallets and the watched bot and team lists are never added, and the log prints counts only."""
+    bc = cfg.get('big_buyers') or {}
+    if bc.get('on', True) is False: return None
+    lim = float(bc.get('min_usd', 2000)); cut = float(bc.get('sell_pct', 0.25)); key = _bb_key(cfg)
+    s = unseal(st.get('bb') or '', key)
+    if s is None: s = {'v': 1, 'w': {}, 'seen': [], 't0': now}   # t0: buys before it are followed without a message
+    mine = {w for ws in (cfg.get('mine') or {}).values() for w in ws} | set((cfg.get('trade') or {}).get('wallets') or [])
+    known = set(cfg.get('meter') or []).union(*[set(ws) for ws in (cfg.get('bots') or {}).values()])
+    jm = (px.get('JOB') or 0) * JOB_SUP / 1e6
+    lab = lambda w: f'{w[:4]}…{w[-4:]}'
+    new = again = sold = 0; t_start = time.time()
+    tr = feed(lim)
+    for a in sorted(tr or [], key=lambda a: a['block_timestamp']):
+        try:
+            if a['kind'] != 'buy' or float(a['volume_in_usd']) < lim: continue
+            ts = calendar.timegm(time.strptime(a['block_timestamp'][:19], '%Y-%m-%dT%H:%M:%S')); usd = float(a['volume_in_usd'])
+        except Exception:
+            continue
+        h = hashlib.sha256(a['tx_hash'].encode()).hexdigest()[:12]
+        if h in s['seen']: continue
+        old = ts < s['t0']
+        if now - ts > (86400 if old else 6 * 3600): s['seen'].append(h); continue
+        if time.time() - t_start > 25: break                 # the rest is read on the next run
+        r = recv(a['tx_hash'])
+        if r is None: continue                               # not read: try again next run
+        s['seen'].append(h)
+        if not r: continue
+        w, got, had = r
+        if w in mine or w in known: continue                 # never the owner's wallets, never a watched list
+        rec = s['w'].get(w)
+        if rec is None:
+            s['w'][w] = {'t': ts, 'usd': round(usd), 'job': round(got), 'mc': round(usd / got * JOB_SUP) if got else 0, 'n': 1, 'last': round(had + got)}
+            if old: s['w'][w]['bf'] = 1                       # followed from an older buy: its first balance read is silent
+            else:
+                new += 1
+                al.append(f"🐳 JOB BIG BUY: ${usd:,.0f} in one buy ({got/1e6:.2f}M JOB) at {ct_hm(ts)}\n"
+                          f"Wallet {lab(w)} · {'already held ' + format(had/1e6, '.2f') + 'M JOB' if had >= DUST else 'held no JOB before'} · JOB ${jm:.2f}M\n"
+                          f"I will tell you when it sells.")
+        else:
+            rec['n'] += 1; rec['usd'] += round(usd); rec['job'] += round(got)
+            rec['last'] = max(rec['last'], round(had + got))
+            if not old:
+                again += 1
+                al.append(f"🐳 JOB BIG BUYER BOUGHT AGAIN: ${usd:,.0f} more ({got/1e6:.2f}M JOB) at {ct_hm(ts)}\n"
+                          f"Wallet {lab(w)} · {rec['n']} big buys, ${rec['usd']:,.0f} in all · JOB ${jm:.2f}M")
+    s['seen'] = s['seen'][-200:]
+    # what the followed wallets hold now ('last' is the most JOB seen since the last message about the wallet)
+    read = 0
+    for w, rec in sorted(s['w'].items(), key=lambda x: -x[1]['t']):
+        if time.time() - t_start > 50: break
+        b = bal(w)
+        if b is None: continue
+        read += 1
+        if rec.pop('bf', None):
+            rec['last'] = round(b)
+            if b < DUST: rec['gone'] = True                  # it was already out before it was followed
+            continue
+        if rec['last'] >= DUST and b < rec['last'] * (1 - cut):
+            out = b < DUST; how = None
+            try:
+                mv = last_out(w, ACCTS.get(w))
+                if mv: how = 'sold' if (mv[3] > 0.01 or (len(mv) > 5 and mv[5] > 1)) else 'left'
+            except Exception:
+                pass
+            head = (('SOLD ALL' if out else f"SOLD {100 * (1 - b / rec['last']):.0f}%") if how != 'left'
+                    else ('IS OUT (JOB left the wallet: sold for another coin, or moved)' if out else f"CUT {100 * (1 - b / rec['last']):.0f}% (JOB left the wallet: sold for another coin, or moved)"))
+            al.append(f"🐳 JOB BIG BUYER {head}" + ('' if out else f" · {rec['last']/1e6:.2f}M → {b/1e6:.2f}M JOB") + '\n'
+                      f"Wallet {lab(w)} · it bought ${rec['usd']:,.0f} at ${rec['mc']/1e6:.2f}M ({ct_day(rec['t'])})\n"
+                      f"JOB ${jm:.2f}M now.")
+            sold += 1; rec['last'] = round(b)
+            if out: rec['gone'] = True
+        elif b > rec['last']:
+            rec['last'] = round(b)
+    keep = sorted(((w, r) for w, r in s['w'].items() if not r.get('gone') and now - r['t'] <= float(bc.get('days', 14)) * 86400), key=lambda x: -x[1]['t'])
+    s['w'] = dict(keep[:int(bc.get('max', 12))])
+    st['bb'] = seal(s, key)
+    return {'feed': tr is not None, 'followed': len(s['w']), 'read': read, 'new': new, 'again': again, 'sold': sold}
 
 def main():
     if not os.environ.get('WATCH_CONFIG'):
@@ -961,6 +1098,13 @@ def main():
         else:
             print('JOB trade feed not read this run; bot-flow check skipped')
 
+    # 7b. Big JOB buyers outside every watched list (the log gets counts only: no wallet, no amount)
+    try:
+        r = big_buyers(cfg, st, px, al, time.time())
+        if r is not None: print(json.dumps({'big_buyers': r}))
+    except Exception as e:
+        print('big-buyer check failed', type(e).__name__)
+
     # 8. CHUMP group buys: WATCH_CONFIG "chump_groups" = {"October": [wallets], ...}. A wallet whose CHUMP balance
     #    rises by chump_buy.min (default 500,000) within chump_buy.mins (default 60) is reported once, then re-based.
     cg = cfg.get('chump_groups') or {}
@@ -1075,7 +1219,7 @@ def main():
         st['plan_day'] = day; json.dump(st, open(SF, 'w'))
     tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
     if al or tw_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
-        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + tw_msgs if x) or None)
+        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + tw_msgs + ([tw_status] if tw_msgs else []) if x) or None)
     if asked:
         send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
