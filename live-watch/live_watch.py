@@ -599,54 +599,66 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
                     c = [x for x in f5 if x[0] <= r['t']]
                     if c: r.update(sp=c[-1][4] * (1 - cost) / usd, est=True)
             if r.get('sp'):
-                lv = level(r)
-                msgs.append(f"✅ {name(k, True)} " + ('has been out of JOB since' if r.get('est') else 'sold all its JOB at') + f" {ct_hm(r['t'])}"
-                            + (f" (market cap about {cap(r['sp']/(1-cost))})" if usd else '') + '.'
-                            + (' I could not read a sale price, so this uses the market price at that time.' if r.get('est') else '') + '\n'
-                            f"Buy-back price, {back*100:.0f}% under the market at your sale:\n"
-                            f"⟦{sig4(lv)}⟧ SOL a coin" + (f" · about ${lv*usd:.6f} · market cap {cap(lv)}" if usd else '') + '\n'
-                            f"That is {1/lv:,.0f} JOB per SOL. Place a limit buy there with all the SOL from the sale. "
-                            f"If JOB runs, leave the order and wait.")
+                lv = level(r); at = f" (market cap about {cap(r['sp']/(1-cost))})" if usd else ''
+                msgs.append('🟢 DO THIS NOW: PLACE THE BUY-BACK ORDER\n'
+                            f"Wallet: {name(k)}\n"
+                            + (f"JOB left this wallet at {ct_hm(r['t'])}. I could not read a sale price, so this uses the market price then{at}.\n"
+                               if r.get('est') else f"You sold at {ct_hm(r['t'])}{at}\n")
+                            + "Order: limit buy JOB, paid with all the SOL from the sale\n"
+                            f"Price: ⟦{sig4(lv)}⟧ SOL per JOB (tap to copy)\n"
+                            + (f"Same price: ${lv*usd:.6f} a coin · market cap {cap(lv)} · {1/lv:,.0f} JOB per SOL\n" if usd else f"Same price: {1/lv:,.0f} JOB per SOL\n")
+                            + f"That is {back*100:.0f}% under the market at your sale.\n"
+                            "Then: leave the order. If JOB runs, do not chase.")
             else:
-                msgs.append(f"💱 {name(k, True)} no longer holds JOB, but I could not read a sale price, so there is no buy-back price for it.")
+                msgs.append(f"⚪ CHECK: {name(k)} no longer holds JOB\n"
+                            "I could not read a sale price, so I have no buy-back price for it.")
         elif b[k] >= DUST and r.get('out'):
             gain = ''
             if r.get('sig'):
                 x = tx(r['sig'], ws[k])
                 if x and x[0] >= DUST:
                     q = lambda v: f'{v/1e6:.3f}M'
-                    gain = f" This trip: {(b[k]/x[0]-1)*100:+.1f}% coins ({q(x[0])} → {q(b[k])})."
-            msgs.append(f"✅ {name(k, True)} is back in JOB.{gain}")
+                    gain = f"This trip: {(b[k]/x[0]-1)*100:+.1f}% coins ({q(x[0])} → {q(b[k])})\n"
+            msgs.append(f"✅ DONE: {name(k)} is back in JOB\n{gain}Nothing to do until the next sell alert.")
             r.clear()
         elif r.get('out') and r.get('sp') and pn and not r.get('hit') and pn <= level(r):
             r['hit'] = True
-            msgs.append(f"🎯 JOB is at the buy-back price for {name(k)}: market cap {cap(pn)} (level {cap(level(r))}).\n"
-                        f"A resting limit order should be filling. No order placed? Buy now with the SOL from the sale.")
+            msgs.append(f"🎯 CHECK YOUR ORDER: {name(k)}\n"
+                        f"JOB is at your buy-back price: market cap {cap(pn)} (your level {cap(level(r))})\n"
+                        "Order placed: it should be filling. Nothing to do.\n"
+                        "No order placed: buy JOB now with the SOL from the sale.")
     if ('JOB', 'sell') in fired:   # a STALLING alert: which wallet sells, if any
         outs = [k for k in (0, 1) if s['w'].get(str(k), {}).get('out')]
         # a wallet whose balance was not read this time counts as holding JOB unless it is known to be out
         ins = [k for k in (0, 1) if k not in outs and (b[k] is None or b[k] >= DUST) and k not in empty]
         m = re.search(r'Up (\d+)% off', next((a for a in al if a.startswith('🔻 JOB STALLING')), ''))
-        late = (f"This alert says Up {m.group(1)}%: in the test those still worked when acted on up to an hour late."
-                if m and int(m.group(1)) >= 30 else f"Alert time {ct_hm(now)}. More than 20 minutes late? Skip this one.")
+        strong = bool(m and int(m.group(1)) >= 30)
+        until = (f"Good until: {ct_hm(now + 3600)} (alerts this strong still worked up to an hour late in the test)" if strong
+                 else f"Good until: {ct_hm(now + 1200)}. After that, skip it.")
         do = None
         if len(ins) == 2: do = (0, '')
         elif len(ins) == 1 and outs:
             o = s['w'][str(outs[0])]
-            if not o.get('sp') or not pn: do = (ins[0], f" Only if the price is above the sale price of {name(outs[0])}.")
-            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f" This alert is above the sale price of {name(outs[0])} ({cap(o['sp']/(1-cost))}).")
-            else: msgs.append(f"💱 Two-wallet trade: no sale on this alert. {name(outs[0], True)} is still out and the price "
-                              f"is under its sale ({cap(o['sp']/(1-cost))}).")
+            if not o.get('sp') or not pn: do = (ins[0], f"Only if: JOB is above the sale price of {name(outs[0])}\n")
+            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f"Why this one: {name(outs[0])} is already out and JOB is above its sale ({cap(o['sp']/(1-cost))})\n")
+            else: msgs.append("⚪ NOTHING TO SELL on this alert\n"
+                              f"{name(outs[0], True)} is still out and JOB is under its sale ({cap(o['sp']/(1-cost))}).")
         if do:
-            msgs.append(f"💱 Two-wallet trade: sell all of {name(do[0])} now.{do[1]} "
-                        f"I will send the buy-back price when I see the sale.\n{late}")
+            msgs.append("🔴 DO THIS NOW: SELL\n"
+                        f"Wallet: {name(do[0])}\n"
+                        "Sell: all the JOB in it, for SOL\n"
+                        f"{do[1]}Why: JOB is stalling after a run (alert below)\n"
+                        f"{until}\n"
+                        "Next: I send your buy-back price within about 5 minutes of the sale.")
     st['tw'] = seal(s, key)
-    parts = []
+    parts, any_out = [], False
     for k in (0, 1):
-        r = s['w'].get(str(k), {})
-        parts.append((name(k, True) if len(names) == 2 and names[k] else f'{k+1} ({tag(k)})') + ' ' + ('not read' if b[k] is None and not r.get('out') else
-                     (f"out since {ct_hm(r['t'])}" + (f", buy-back {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
-    return msgs, '💱 Trading wallets: ' + ' · '.join(parts), all(x is not None for x in b)
+        r = s['w'].get(str(k), {}); any_out = any_out or bool(r.get('out'))
+        parts.append(f"• {name(k)}: " + ('not read this time' if b[k] is None and not r.get('out') else
+                     (f"out since {ct_hm(r['t'])}" + (f", buy-back order at {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
+    todo = ('Waiting for JOB to fall to the buy-back price. Nothing else to do.' if any_out
+            else 'Nothing to do now. The next step comes with a "🔻 JOB STALLING" alert.')
+    return msgs, '💱 Trading wallets\n' + '\n'.join(parts) + '\n' + todo, all(x is not None for x in b)
 
 def main():
     if not os.environ.get('WATCH_CONFIG'):
@@ -987,7 +999,8 @@ def main():
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
     # Layout: time, holdings and market caps first, then the alerts, then any private notes. The full level list
     # is added only when it is asked for, once a day, or when a level is within 10% (it rarely changes).
-    notes = [x for x in (slice_note(cfg, st, px, amts, n, k) for n, k in fired) if x] if hold else []
+    carded = any(m.startswith(('🔴', '⚪ NOTHING')) for m in tw_msgs)   # the two-wallet card already says what to do on a JOB stall
+    notes = [x for x in (slice_note(cfg, st, px, amts, n, k) for n, k in fired if not (carded and (n, k) == ('JOB', 'sell'))) if x] if hold else []
     near = False
     for n in ('CHUMP', 'JOB'):
         if not px.get(n): continue
@@ -999,9 +1012,9 @@ def main():
     daily = bool(al and plan and st.get('plan_day') != day)
     if daily:
         st['plan_day'] = day; json.dump(st, open(SF, 'w'))
-    tail = '\n\n'.join(tw_msgs + notes + ([plan] if plan and (near or daily) else [])) or None
-    if al or tw_msgs:
-        send([f'🕐 {ct_now()}'] + (al or ['💱 JOB two-wallet trade']), tail, hold)
+    tail = '\n\n'.join(notes + ([plan] if plan and (near or daily) else [])) or None
+    if al or tw_msgs:   # what to do comes right under the holdings, ahead of the alerts that explain it
+        send([f'🕐 {ct_now()}'] + al, tail, '\n\n'.join(x for x in [hold] + tw_msgs if x) or None)
     if asked:
         send([f'🕐 {ct_now()}', levels_line(cfg, st, px)], '\n\n'.join(x for x in (tw_status, plan) if x) or None,
              hold or '👛 Could not read your balances this time. Send "holdings" again in a few minutes.')
