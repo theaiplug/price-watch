@@ -206,7 +206,7 @@ def push_confirm(ps, ok, now, wait=240):
 
 TW_LV = {}   # trading wallet -> its buy-back price in dollars a coin, set by trade_check for this run only (memory)
 
-def my_cash(cfg, px):
+def my_cash(cfg, px, bal=None):
     """What the owner's wallets hold besides the two coins, i.e. what there is to buy with: USDC/USDT and SOL (plus
     wrapped SOL) in the "mine" JOB wallets, ETH (plus wrapped ETH) in the "mine" CHUMP wallets. Read live; private
     text, never logged or saved. Token look-alikes are not counted: only the real USDC and USDT mints and the pool's
@@ -219,7 +219,10 @@ def my_cash(cfg, px):
         ws = mine.get('JOB') or []
         pj = PAIR.get('JOB') or {}; solusd = float(pj['priceUsd']) / float(pj['priceNative']) if pj.get('priceNative') else None
         sol = 0.0; stable = []
-        if ws:
+        if ws and bal is not None:   # already read this run (see balances)
+            sol = sum(bal[w]['SOL'] for w in ws)
+            stable = [(w, bal[w]['USD'], 'USDC') for w in ws if bal[w]['USD'] >= 1]
+        elif ws:
             r, good = sol_rpc('getMultipleAccounts', [ws, {'encoding': 'base64', 'dataSlice': {'offset': 0, 'length': 0}}])
             if not good or r is None: raise RuntimeError('read failed')
             sol += sum((a or {}).get('lamports', 0) for a in r['value']) / 1e9
@@ -232,6 +235,7 @@ def my_cash(cfg, px):
                     if i['mint'] in STABLE: k_ = 'USDC' if i['mint'] == STABLE[0] else 'USDT'; st_[k_] = st_.get(k_, 0.0) + v
                     elif i['mint'] == WSOL: sol += v
                 stable += [(w, v, k_) for k_, v in st_.items() if v >= 1]
+        if ws:
             ok = True
             for w, v, kind in stable:
                 p = TW_LV.get(w) or px.get('JOB')
@@ -259,11 +263,14 @@ def my_cash(cfg, px):
     if not ok: return None
     return ('💵 Cash to buy with: ' + (' · '.join(parts) if parts else 'none'), usd_all)
 
-def my_holdings(cfg, px, amts=None, resting=None):
+def my_holdings(cfg, px, amts=None, resting=None, bal=None, buying=None, asof=None):
     """Owner's own coin totals, read live from the chain each time an alert is sent.
     Wallets come from the private config ("mine": {"CHUMP": [...], "JOB": [...]}); amounts are never logged or saved.
     `resting` = [(wallet label, JOB coins)] for coins that sit in a resting sell order: they are not in any wallet, so
-    they get a line of their own and a total that counts them, or the coin total would look as if it had dropped."""
+    they get a line of their own and a total that counts them, or the coin total would look as if it had dropped.
+    `bal` = this run's reading from balances() (when given, JOB and the cash come from it: one request, not one per
+    wallet); `buying` = [(wallet label, SOL, dollars)] waiting inside resting buy orders; `asof` = the time of the
+    reading when it is the last good one and not a fresh one."""
     mine = cfg.get('mine') or {}
     out, total = [], 0.0
     try:
@@ -279,7 +286,7 @@ def my_holdings(cfg, px, amts=None, resting=None):
         ws = mine.get('JOB') or []
         if ws:
             amt = 0.0
-            for w in ws:
+            for w in ([] if bal is not None else ws):
                 body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'getTokenAccountsByOwner',
                                    'params': [w, {'mint': GTP['JOB'][2]}, {'encoding': 'jsonParsed'}]}).encode()
                 d = None
@@ -293,6 +300,7 @@ def my_holdings(cfg, px, amts=None, resting=None):
                     time.sleep(2)
                 if not d or 'result' not in d: raise RuntimeError('read failed')
                 amt += sum(float(a['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for a in d['result']['value'])
+            if bal is not None: amt = sum(bal[w]['JOB'] for w in ws)
             if px.get('JOB'):
                 out.append(f"{amt/1e6:.3f}M JOB (${amt*px['JOB']:,.0f})"); total += amt * px['JOB']
                 if amts is not None: amts['JOB'] = amt
@@ -303,17 +311,24 @@ def my_holdings(cfg, px, amts=None, resting=None):
     both = len(out) > 1
     if missed: out.append(' and '.join(missed) + ' balance not read this time')
     caps = ' · '.join(f"{n} ${px[n]*SUP[n]/1e6:.2f}M" for n in ('CHUMP', 'JOB') if px.get(n))
-    cash = my_cash(cfg, px) if cfg.get('cash', True) is not False else None
+    cash = my_cash(cfg, px, bal) if cfg.get('cash', True) is not False else None
     cline = ''
     if cash:
         cline = '\n' + cash[0] + (f" · coins + cash ${total + cash[1]:,.0f}" if not missed and cash[1] >= 1 else '')
-    rline = allin = ''
+    rline = bline = allin = ''; rusd = busd = 0.0
     if resting and px.get('JOB'):
         rt = sum(c for _, c in resting); rusd = rt * px['JOB']
         rline = (f"\n📦 In your sell orders, not counted above: {rt/1e6:.3f}M JOB (${rusd:,.0f}): "
                  + ' · '.join(f"{n} {c/1e6:.3f}M" for n, c in resting))
-        if not missed: allin = f"\n🧮 Everything together: ${total + rusd + (cash[1] if cash else 0):,.0f}"
-    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + rline + cline + allin
+    if buying:
+        pj = PAIR.get('JOB') or {}; solusd = float(pj['priceUsd']) / float(pj['priceNative']) if pj.get('priceNative') else 0.0
+        busd = sum(s_ * solusd + u for _, s_, u in buying)
+        one = lambda s_, u: ' + '.join(x for x in ((f"{s_:.2f} SOL" if s_ >= 0.01 else ''), (f"${u:,.0f}" if u >= 1 else '')) if x)
+        bline = (f"\n🛒 In your buy orders, not counted above: ${busd:,.0f}: "
+                 + ' · '.join(f"{n} {one(s_, u)}" for n, s_, u in buying))
+    if (rline or bline) and not missed: allin = f"\n🧮 Everything together: ${total + rusd + busd + (cash[1] if cash else 0):,.0f}"
+    aline = f"\n⏱ Balances as of {ct_hm(asof)} (the chain was busy just now)" if asof else ''
+    return ('👛 You hold ' + ' · '.join(out) + (f' · together ${total:,.0f}' if both else '') + rline + bline + cline + allin + aline
             + (f'\n📊 Market cap now: {caps}' if caps else ''))
 
 COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
@@ -775,6 +790,88 @@ def stable_bal(w):
         return sum(float(i['tokenAmount']['uiAmount'] or 0) for i in info if i['mint'] in STABLE)
     except Exception:
         return None
+
+SOL_PLAIN = ('https://solana-rpc.publicnode.com',)   # a second public source; it serves plain account reads only (no owner look-ups)
+
+def sol_plain(method, params):
+    """A plain account read (no owner look-up): the usual source first, then a second public one."""
+    r, ok = sol_rpc(method, params)
+    if ok and r is not None: return r, True
+    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+    for u in SOL_PLAIN:
+        try:
+            d = json.load(urllib.request.urlopen(urllib.request.Request(u, data=body, headers={'Content-Type': 'application/json'}), timeout=15))
+            if 'result' in d: return d['result'], True
+        except Exception:
+            pass
+    return None, False
+
+def tok_accounts(owner):
+    """The token accounts of one owner that count here (JOB, USDC/USDT, wrapped SOL), or None when not read."""
+    r, ok = sol_rpc('getTokenAccountsByOwner', [owner, {'mint': GTP['JOB'][2]}, {'encoding': 'jsonParsed'}])
+    if not ok or r is None: return None
+    try:
+        out = [a['pubkey'] for a in r['value']]
+        r, ok = sol_rpc('getTokenAccountsByOwner', [owner, {'programId': 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'}, {'encoding': 'jsonParsed'}])
+        if not ok or r is None: return None
+        return out + [a['pubkey'] for a in r['value'] if a['account']['data']['parsed']['info']['mint'] in STABLE + (WSOL,)]
+    except Exception:
+        return None
+
+def balances(cfg, st, owners, now, find=tok_accounts, read=sol_plain):
+    """What each owner holds right now, as ({owner: {'JOB': coins, 'USD': USDC + USDT, 'SOL': SOL + wrapped SOL,
+    'WSOL': the wrapped part}}, None). The public source refuses many owner look-ups in a row, so the token accounts
+    of each owner are looked up rarely (an owner not known yet, plus the one looked up longest ago, at most every
+    10 minutes) and kept sealed in the state; the amounts are then read with ONE plain request.
+    When that read fails, the last good reading comes back with its time: (reading, time). (None, None) = nothing.
+    Private: addresses and amounts are kept only sealed and are never printed."""
+    key = _tw_key(cfg); bk = unseal(st.get('ab') or '', key) or {'v': 1}
+    bk.setdefault('a', {}); bk.setdefault('d', {})
+    owners = [o for o in dict.fromkeys(owners) if o]
+    todo = [o for o in owners if o not in bk['a']]
+    known = sorted((o for o in owners if o in bk['a']), key=lambda o: bk['d'].get(o, 0))
+    if known and now - bk['d'].get(known[0], 0) >= 600: todo.append(known[0])   # new token accounts get found this way
+    for o in todo:
+        lst = find(o)
+        if lst is not None: bk['a'][o] = lst; bk['d'][o] = now
+    out = None
+    if owners and all(o in bk['a'] for o in owners):
+        pubs = list(owners); idx = {}
+        for o in owners:
+            for p in bk['a'][o]: idx[p] = o; pubs.append(p)
+        try:
+            r, ok = read('getMultipleAccounts', [pubs[:100], {'encoding': 'jsonParsed'}])
+            if ok and r is not None and len(r['value']) == len(pubs[:100]):
+                out = {o: {'JOB': 0.0, 'USD': 0.0, 'SOL': 0.0, 'WSOL': 0.0} for o in owners}
+                for n, (p, a) in enumerate(zip(pubs, r['value'])):
+                    if n < len(owners): out[p]['SOL'] += ((a or {}).get('lamports') or 0) / 1e9; continue
+                    if not a: continue   # a closed token account holds nothing
+                    i = a['data']['parsed']['info']; v = float(i['tokenAmount']['uiAmount'] or 0); o = idx[p]
+                    if i['mint'] == GTP['JOB'][2]: out[o]['JOB'] += v
+                    elif i['mint'] in STABLE: out[o]['USD'] += v
+                    elif i['mint'] == WSOL: out[o]['SOL'] += v; out[o]['WSOL'] += v
+        except Exception:
+            out = None
+    if out is not None:
+        bk['last'] = {'t': now, 'b': out}; st['ab'] = seal(bk, key); return out, None
+    st['ab'] = seal(bk, key)
+    last = bk.get('last') or {}
+    if last.get('b') and all(o in last['b'] for o in owners): return {o: last['b'][o] for o in owners}, last.get('t')
+    return None, None
+
+def buying_orders(cfg, st, bal):
+    """The trading wallets with money waiting inside a resting BUY order, as [(label, SOL, dollars)], read from each
+    wallet's order account (see order_cmd). Private: used only in the owner's holdings text, never printed."""
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
+    if len(ws) < 2 or not bal: return []
+    va = (unseal(st.get('ok') or '', _tw_key(cfg)) or {}).get('va') or {}
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    out = []
+    for k in (0, 1):
+        b = bal.get(va.get(str(k)) or '') or {}
+        if b.get('WSOL', 0) >= 0.01 or b.get('USD', 0) >= 1:
+            out.append((names[k] if len(names) == 2 and names[k] else f'wallet {k+1}', b.get('WSOL', 0.0), b.get('USD', 0.0)))
+    return out
 
 def job_tx(sig, w):
     """One transaction seen from wallet w: (JOB before, JOB after, SOL gained incl. wrapped SOL, block time,
@@ -1838,11 +1935,21 @@ def main():
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
     need_hold = bool((al or asked or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
-    rest_o = []
+    rest_o = []; buy_o = []; B = B_at = None
     if need_hold:
-        try: rest_o = resting_orders(cfg, st)   # coins inside resting sell orders (private)
+        try:   # one reading of all the owner's wallets and order accounts for this message (private)
+            va_ = (unseal(st.get('ok') or '', _tw_key(cfg)) or {}).get('va') or {}
+            own_ = list((cfg.get('mine') or {}).get('JOB') or []) + [v for v in va_.values() if v]
+            if own_:
+                B, B_at = balances(cfg, st, own_, now); json.dump(st, open(SF, 'w'))
+        except Exception:
+            B = B_at = None
+        print(json.dumps({'balances': 'none' if B is None else 'last good' if B_at else 'live'}))
+        try: rest_o = resting_orders(cfg, st, bal=(lambda a: (B.get(a) or {}).get('JOB')) if B else job_bal)   # coins inside resting sell orders (private)
         except Exception: rest_o = []
-    hold = my_holdings(cfg, px, amts, rest_o) if need_hold else None
+        try: buy_o = buying_orders(cfg, st, B)   # money inside resting buy orders (private)
+        except Exception: buy_o = []
+    hold = my_holdings(cfg, px, amts, rest_o, B, buy_o, B_at) if need_hold else None
     plan = plan_lines(cfg, st, px, amts) if hold else None
     print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
