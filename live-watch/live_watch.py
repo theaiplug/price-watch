@@ -550,9 +550,9 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     the buy-back price (`back` under the market price at the sale); when that price is reached; and when the wallet
     holds JOB again. The second wallet sells only on a later alert at or above the first one's sale while that one is out.
 
-    Wallets: WATCH_CONFIG "trade": {"wallets": [first, second]} or, without it, the two "mine" JOB wallets holding the
-    fewest coins when the tracker first runs (three or more wallets needed). Optional "trade": {"back": 0.08,
-    "cost": 0.012, "on": false}. What is saved between runs (which wallet is out, its sale price and time) is kept
+    Wallets: WATCH_CONFIG "trade": {"wallets": [first, second], "names": ["...", "..."]} (names are the owner's own
+    labels, optional) or, without it, the two "mine" JOB wallets holding the fewest coins when the tracker first runs
+    (three or more wallets needed). Optional "trade": {"back": 0.08, "cost": 0.012, "on": false}. What is saved between runs (which wallet is out, its sale price and time) is kept
     sealed with a key made from the private wallet list, so the public cache shows nothing; no coin amount is saved.
     Returns (messages, status line, read_ok); the texts are private: Telegram only, never printed."""
     tc = cfg.get('trade') or {}
@@ -570,13 +570,17 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
             pick = s['pick'] = sorted(two, key=lambda i: -allb[i])   # the bigger of the two goes first
             s['w'] = {}
         ws = [mine[i] for i in pick]
+    pid = hashlib.sha256('|'.join(ws).encode()).hexdigest()[:16]
+    if s.get('id') != pid: s.update(id=pid, w={})   # a different pair of wallets: nothing saved about the old pair applies
     b = [bal(w) for w in ws]
     try:
         pn = float(PAIR['JOB']['priceNative']); usd = px['JOB'] / pn   # JOB in SOL, and dollars per SOL
     except Exception:
         pn = usd = None
     tag = lambda k: f'{ws[k][:4]}…{ws[k][-4:]}'   # start and end of the address, the way wallet apps show it
-    name = lambda k, first=False: ('W' if first else 'w') + f'allet {k+1} ({tag(k)})'
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    name = lambda k, first=False: (f'{names[k]} ({tag(k)})' if len(names) == 2 and names[k]
+                                   else ('W' if first else 'w') + f'allet {k+1} ({tag(k)})')
     cap = lambda sol_px: f'${sol_px*usd*JOB_SUP/1e6:.3f}M' if usd else f'{sig4(sol_px)} SOL a coin'
     level = lambda r: r['sp'] / (1 - cost) * (1 - back)   # 8% under the market price at the sale
     msgs, empty = [], set()
@@ -629,8 +633,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         if len(ins) == 2: do = (0, '')
         elif len(ins) == 1 and outs:
             o = s['w'][str(outs[0])]
-            if not o.get('sp') or not pn: do = (ins[0], f" Only if the price is above {name(outs[0])}'s sale.")
-            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f" This alert is above {name(outs[0])}'s sale ({cap(o['sp']/(1-cost))}).")
+            if not o.get('sp') or not pn: do = (ins[0], f" Only if the price is above the sale price of {name(outs[0])}.")
+            elif pn >= o['sp'] / (1 - cost): do = (ins[0], f" This alert is above the sale price of {name(outs[0])} ({cap(o['sp']/(1-cost))}).")
             else: msgs.append(f"💱 Two-wallet trade: no sale on this alert. {name(outs[0], True)} is still out and the price "
                               f"is under its sale ({cap(o['sp']/(1-cost))}).")
         if do:
@@ -640,7 +644,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     parts = []
     for k in (0, 1):
         r = s['w'].get(str(k), {})
-        parts.append(f"{k+1} ({tag(k)}) " + ('not read' if b[k] is None and not r.get('out') else
+        parts.append((name(k, True) if len(names) == 2 and names[k] else f'{k+1} ({tag(k)})') + ' ' + ('not read' if b[k] is None and not r.get('out') else
                      (f"out since {ct_hm(r['t'])}" + (f", buy-back {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
     return msgs, '💱 Trading wallets: ' + ' · '.join(parts), all(x is not None for x in b)
 
