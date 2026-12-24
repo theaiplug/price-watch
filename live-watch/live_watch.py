@@ -575,7 +575,8 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
         pn = float(PAIR['JOB']['priceNative']); usd = px['JOB'] / pn   # JOB in SOL, and dollars per SOL
     except Exception:
         pn = usd = None
-    name = lambda k, first=False: ('W' if first else 'w') + f'allet {k+1} ({ws[k][:6]}…)'
+    tag = lambda k: f'{ws[k][:4]}…{ws[k][-4:]}'   # start and end of the address, the way wallet apps show it
+    name = lambda k, first=False: ('W' if first else 'w') + f'allet {k+1} ({tag(k)})'
     cap = lambda sol_px: f'${sol_px*usd*JOB_SUP/1e6:.3f}M' if usd else f'{sig4(sol_px)} SOL a coin'
     level = lambda r: r['sp'] / (1 - cost) * (1 - back)   # 8% under the market price at the sale
     msgs, empty = [], set()
@@ -639,7 +640,7 @@ def trade_check(cfg, st, px, f5, fired, al, now, bal=job_bal, last_out=last_job_
     parts = []
     for k in (0, 1):
         r = s['w'].get(str(k), {})
-        parts.append(f"{k+1} ({ws[k][:6]}…) " + ('not read' if b[k] is None and not r.get('out') else
+        parts.append(f"{k+1} ({tag(k)}) " + ('not read' if b[k] is None and not r.get('out') else
                      (f"out since {ct_hm(r['t'])}" + (f", buy-back {cap(level(r))}" if r.get('sp') else '')) if r.get('out') else 'in JOB'))
     return msgs, '💱 Trading wallets: ' + ' · '.join(parts), all(x is not None for x in b)
 
