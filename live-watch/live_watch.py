@@ -379,6 +379,8 @@ def copy_spans(text):
         plain += part
     return plain, ents
 
+KEYS = ('Where', 'Orders', 'Gains')   # buttons under the chat: a tap sends the word, and the next run answers it
+
 def send(lines, private=None, top=None):
     """lines[0] is the time line. `top` (the owner's holdings) goes right under it, before the alerts;
     `private` goes at the end. Both are private: they are sent to Telegram only and never printed."""
@@ -390,8 +392,10 @@ def send(lines, private=None, top=None):
     if not tok or not chat:
         print('Telegram secrets missing:', 'TELEGRAM_BOT_TOKEN' if not tok else '', 'TELEGRAM_CHAT_ID' if not chat else '', '; alerts were:\n' + public_text); return
     plain, ents = copy_spans(text)
-    forms = ([{'chat_id': chat, 'text': plain, 'entities': json.dumps(ents)}] if ents else []) + [{'chat_id': chat, 'text': plain}]
-    for form in forms:  # with tap-to-copy values first; the same text without them if Telegram refuses that
+    keys = json.dumps({'keyboard': [[{'text': x} for x in KEYS]], 'resize_keyboard': True, 'is_persistent': True})
+    forms = ([{'chat_id': chat, 'text': plain, 'entities': json.dumps(ents), 'reply_markup': keys}] if ents else []) + [
+        {'chat_id': chat, 'text': plain, 'reply_markup': keys}, {'chat_id': chat, 'text': plain}]
+    for form in forms:  # with tap-to-copy values and the buttons first; the same text without them if Telegram refuses that
         body = urllib.parse.urlencode(form).encode()
         for i in range(3):
             try:
@@ -1592,7 +1596,7 @@ def short_caps(text):
     """$0.917M -> $917K (how the owner reads JOB's market cap)."""
     return re.sub(r'\$0\.(\d{2,3})M\b', lambda m: f"${round(float('0.' + m[1]) * 1000)}K", text)
 
-def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None):
+def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None, plain=False):
     """Every box of Jupiter's order form for one step, in the form's own order, one a line, typed values
     tap-to-copy (the form keeps nothing between visits)."""
     rows = ['Fill in the form (tap a value to copy it):' if kind in ('buy', 'sell') else 'In Jupiter (tap a value to copy it):',
@@ -1600,11 +1604,13 @@ def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None):
     at = f"• Price: {price}" + (f" (this is {cap})" if cap else '') if price else None
     if kind == 'buy':
         coin = pay if pay in ('SOL', 'USDC', 'USDT') else 'SOL or USDC, whichever the sale paid'
-        how = (f"⟦{amount}⟧ (all the {coin} in this wallet" + (', less a little for fees)' if coin == 'SOL' else ')') if amount else
+        how = (f"⟦{amount}⟧" if amount and plain else
+               f"⟦{amount}⟧ (all the {coin} in this wallet" + (', less a little for fees)' if coin == 'SOL' else ')') if amount else
                'all of it but about 0.05 for fees' if coin == 'SOL' else 'MAX')
         rows += [f"• Sell: {coin}", f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', f"• Amount: {how}", at, '• Expiry: 1W']
     elif kind == 'sell':
-        how = f"⟦{amount}⟧ (only the coins that came back. The rest of this wallet stays free, so do not tap MAX)" if amount else 'MAX'
+        how = (f"⟦{amount}⟧" if amount and plain else
+               f"⟦{amount}⟧ (only the coins that came back. The rest of this wallet stays free, so do not tap MAX)" if amount else 'MAX')
         rows += ['• Sell: JOB', f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', f"• Amount: {how}", at, '• Expiry: 1W']
     elif kind == 'edit':
         rows += ['• Your Limit Orders → Edit', at, '• If Edit is refused (the order is part filled): Cancel it, then place it again']
@@ -1703,6 +1709,7 @@ def waiting_line(orders):
 # fill when the chart touches it: a buy fills with the chart about this far UNDER its price, a sell about this far OVER
 # (measured on fills; trade.fill_gap overrides). The order service keeps prices off the chain, so they are noted here.
 FILL_GAP = {'buy': 0.028, 'sell': 0.012}
+JUP_FEE = 0.003   # the order service's own cut of a fill, about
 
 def _cap_px(tok):
     """A JOB price from a price ('0.000913') or from a market cap ('855k', '$950K', '1.02m', '950000'). None if unreadable."""
@@ -1715,10 +1722,10 @@ def _cap_px(tok):
 
 def price_cmd(text):
     """"price <wallet name> sell|buy <price>" notes the price of that wallet's resting orders of that side; several orders:
-    one "<price>:<amount>" each, and ":<hours until it ends>" after that when wanted. A price may be a market cap
-    ("855k"). "price <wallet name> sell off" forgets them. "orders" asks for the list.
+    one "<price>:<amount>" each, then ":<hours until it ends>" and ":<coin it pays or gets>" when wanted. A price may
+    be a market cap ("855k"). "price <wallet name> sell off" forgets them. "orders" asks for the list.
     Returns None (not such a message), {'list': True}, {'bad': True}, {'who', 'side', 'off': True}
-    or {'who', 'side', 'notes': [[price, amount | None, hours | None]]}."""
+    or {'who', 'side', 'notes': [[price, amount | None, hours | None, coin | None]]}."""
     t = text.strip().lower().lstrip('/').split('@')[0]
     if t.rstrip('?') in ('orders', 'my orders', 'order', 'open orders'): return {'list': True}
     m = re.match(r'price\s+(.+?)\s+(sell|buy)s?\b(.*)$', t, re.S)
@@ -1731,79 +1738,171 @@ def price_cmd(text):
         try: amt = float(a[1]) if len(a) > 1 and a[1] else None; hrs = float(a[2]) if len(a) > 2 and a[2] else None
         except ValueError: return {'bad': True}
         if not px_: return {'bad': True}
-        notes.append([px_, amt, hrs])
+        notes.append([px_, amt, hrs, a[3].upper() if len(a) > 3 and a[3] in ('sol', 'usdc', 'usdt') else None])
     return {'who': who, 'side': side, 'notes': notes} if notes else {'bad': True}
 
+def check_cmd(text):
+    """"check 870k" (or a price; "buy" or "sell" after it when wanted): where an order typed at that price would fill.
+    Returns None (not such a message) or {'px': price | None, 'side': 'buy' | 'sell' | None}."""
+    m = re.match(r'check\s+\$?\s*([\d.,]+\s*[km]?)\s*(buy|sell)?', text.strip().lower().lstrip('/'))
+    return {'px': _cap_px(m.group(1).replace(' ', '')), 'side': m.group(2)} if m else None
+
 def _notes(st, key):
+    """The sealed price notes: per trading wallet and side ('0s', '1b') a list of {'p' price, 'a' amount when placed,
+    'e' when it ends, 'c' coin, 'r' what was left at the last look, 'nm' and 'x' = which notes were already sent}."""
     d = unseal(st.get('ol') or '', key) or {'v': 1}
-    d.setdefault('n', {})
+    d['n'] = {k: [n if isinstance(n, dict) else {'p': n[0], 'a': n[1], 'e': n[2]} for n in v] for k, v in (d.get('n') or {}).items()}
     return d
 
 def price_notes(cfg, st, cmds, px, now):
     """Takes the owner's "price ..." messages into the sealed notes. Returns (the reply or None, how many prices are noted)."""
     tc = cfg.get('trade') or {}; names = [str(x) for x in (tc.get('names') or [])[:2]]
-    key = _tw_key(cfg); d = _notes(st, key); reply = None
+    key = _tw_key(cfg); d = _notes(st, key); said = []
     for t in cmds or []:
         c = price_cmd(t)
         if not c or c.get('list'): continue
         k = next((i for i, nm in enumerate(names) if c.get('who') and (nm.lower().startswith(c['who']) or c['who'].startswith(nm.lower()))), None)
         cur = px.get('JOB')
         if c.get('bad') or k is None or (c.get('notes') and cur and any(not 0.3 * cur <= n[0] <= 4 * cur for n in c['notes'])):
-            reply = ('⚪ ORDER PRICE NOT NOTED: I could not read that. Send it like: price ' + (names[1].lower() if len(names) == 2 else 'wallet name')
+            said.append('⚪ ORDER PRICE NOT NOTED: I could not read that. Send it like: price ' + (names[1].lower() if len(names) == 2 else 'wallet name')
                      + ' buy 855k'); continue
-        if c.get('off'): d['n'].pop(f"{k}{c['side'][0]}", None); reply = f"✅ ORDER PRICE FORGOTTEN: {names[k]}, {c['side']} orders"; continue
-        d['n'][f"{k}{c['side'][0]}"] = [[n[0], n[1], (now + n[2] * 3600) if n[2] else None] for n in c['notes']]
-        reply = (f"✅ ORDER PRICE NOTED: {names[k]}, {c['side']} " + ' and '.join(capk(n[0] * JOB_SUP) for n in c['notes']))
+        if c.get('off'): d['n'].pop(f"{k}{c['side'][0]}", None); said.append(f"✅ ORDER PRICE FORGOTTEN: {names[k]}, {c['side']} orders"); continue
+        d['n'][f"{k}{c['side'][0]}"] = [{'p': n[0], 'a': n[1], 'e': (now + n[2] * 3600) if n[2] else None, 'c': n[3], 't': now} for n in c['notes']]
+        said.append(f"✅ ORDER PRICE NOTED: {names[k]}, {c['side']} " + ' and '.join(capk(n[0] * JOB_SUP) for n in c['notes']))
     st['ol'] = seal(d, key)
-    return reply, sum(len(v) for v in d['n'].values())
+    return ('\n'.join(said[-4:]) or None), sum(len(v) for v in d['n'].values())
 
-def order_block(cfg, st, bal, px, now, live=True):
-    """The owner's resting orders in lines, the nearest to filling first: what waits, the chart level where it really
-    fills and how far that is from now, and the price the owner typed. Orders of one wallet, side and price are one
-    line; an order ending within a day gets a line; an order with no noted price says so. Notes of orders that are
-    gone are dropped (when `live`). None when there are no orders. Private text: Telegram only, never printed."""
+def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
+    """The owner's resting orders: (the lines for the cards or None, cards about them, what this run's trades filled).
+    The lines, nearest to filling first: what waits, the chart level where it really fills and how far that is from
+    now, and the price the owner typed. Orders of one wallet, side and price are one line; an order ending within a
+    day gets a line; an order with no noted price says so. Each order on the chain takes the note whose amount at the
+    last look is nearest above its own; a note whose order is gone is dropped (when `live`): at once when a trade of
+    this run explains it (`traded` = this run's own trades as (wallet name, 'sold' | 'bought')), else at the second
+    look without it.
+    The cards (only with `f5`, the 5-minute candles): the chart passed an order's typed price and it did not fill
+    (once, armed again 3% away); an order ends within 3 hours (and the evening before, when it ends by the next
+    morning), with the boxes to place it again; an order is gone though nothing was traded.
+    Private text: Telegram only, never printed."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; cur = px.get('JOB')
-    if len(ws) < 2 or not bal or not cur: return None
+    if len(ws) < 2 or not bal or not cur: return None, [], []
     key = _tw_key(cfg); va = (unseal(st.get('ok') or '', key) or {}).get('va') or {}
     d = _notes(st, key); gap = dict(FILL_GAP, **(tc.get('fill_gap') or {}))
     names = [str(x) for x in (tc.get('names') or [])[:2]]
     amt_s = lambda kind, a: f"{_q(a)} JOB" if kind == 'JOB' else f"{a:.2f} SOL" if kind == 'SOL' else f"${a:,.0f}"
-    rows = []; seen = set()
+    lvl = lambda side, p_: p_ / (1 + gap['buy']) if side == 'buy' else p_ * (1 + gap['sell'])
+    off = 5 if ct_now().endswith('CDT') else 6; hour = lambda t: time.gmtime(t - off * 3600).tm_hour
+    ref = lambda n: n['r'] if n.get('r') is not None else n.get('a')
+    def again(k, nm, side, kind, a, n):                                        # the boxes to place an order again
+        wal = f'{nm} ({ws[k][:4]}…{ws[k][-4:]})'; mark, cap = f"⟦{p5(n['p'])}⟧", capk(n['p'] * JOB_SUP)
+        if side == 'buy': return jup_boxes('buy', wal, 'SOL' if kind == 'SOL' else 'USDC', mark, cap, f"{a:.2f}" if kind == 'SOL' else f"{a:.0f}", plain=True)
+        return jup_boxes('sell', wal, n.get('c') or 'the same coin as before (SOL or USDC)', mark, cap, str(math.floor(a)), plain=True)
+    rows = []; cards = []; done = []
     for k in (0, 1):
         v = bal.get(va.get(str(k)) or '')
-        if v is None: seen.update((f'{k}s', f'{k}b')); continue                 # this wallet's orders were not read: keep its notes
+        if v is None: continue                                                 # this wallet's orders were not read: its notes stay
         nm = names[k] if len(names) == 2 and names[k] else f'wallet {k+1}'
         for side in ('sell', 'buy'):
             real = sorted(((kind, a) for kind, a in v.get('ord') or [] if (kind == 'JOB') == (side == 'sell')), key=lambda x: -x[1])
             nk = f'{k}{side[0]}'; notes = list(d['n'].get(nk) or []); used = []; got = []
-            for kind, a in real:                                               # each order takes the note nearest above its amount
-                free = [n for n in notes if not any(n is u for u in used)]
-                fit = sorted((n for n in free if n[1] is None or n[1] >= a * 0.999), key=lambda n: (n[1] is None, (n[1] or 0) - a))
+            did = (nm, 'sold' if side == 'sell' else 'bought') in traded
+            for kind, a in real:
+                fit = sorted((n for n in notes if not any(n is u for u in used) and (ref(n) is None or ref(n) >= a * 0.999)),
+                             key=lambda n: (ref(n) is None, (ref(n) or 0) - a))
                 n = fit[0] if fit else None
-                if n is not None: used.append(n)
+                if n is not None:
+                    used.append(n)
+                    if n.get('r') and a < n['r'] * 0.999:
+                        done.append(f"◐ PART FILLED: {side.upper()} · {nm}, typed {capk(n['p'] * JOB_SUP)}: {amt_s(kind, a)} still waiting of {amt_s(kind, n['r'])}")
+                    n['r'] = a; n['k'] = kind; n['g'] = 0
                 got.append((kind, a, n))
-            if real: seen.add(nk)
-            if live: d['n'][nk] = used                                         # notes of orders that are gone go
-            for p_ in sorted({round(n[0], 9) if n else None for _, _, n in got}, key=lambda x: (x is None, x)):
-                grp = [(kind, a, n) for kind, a, n in got if (round(n[0], 9) if n else None) == p_]
+            keep = list(used)
+            for n in [n for n in notes if not any(n is u for u in used)]:      # its order is not there
+                kind = n.get('k') or ('JOB' if side == 'sell' else 'SOL'); left = ref(n)
+                if did:
+                    if left: done.append(f"✅ FILLED: {side.upper()} {amt_s(kind, left)} · {nm}, typed {capk(n['p'] * JOB_SUP)}")
+                elif not n.get('g'):
+                    n['g'] = 1; keep.append(n)                                 # one look without it is not enough
+                elif f5 is not None and n.get('r'):
+                    cards.append((f"⚪ ORDER NO LONGER WAITING: {side.upper()} {amt_s(kind, n['r'])} · {nm}, typed {capk(n['p'] * JOB_SUP)}. "
+                                  'It ended or was cancelled without filling. ' + ('The coins are' if side == 'sell' else 'The cash is') + ' back in the wallet.',
+                                  f"place it again if you still want it · {nm} · at {capk(n['p'] * JOB_SUP)}", again(k, nm, side, kind, n['r'], n)))
+            if live: d['n'][nk] = keep
+            for p_ in sorted({round(n['p'], 9) if n else None for _, _, n in got}, key=lambda x: (x is None, x)):
+                grp = [(kind, a, n) for kind, a, n in got if (round(n['p'], 9) if n else None) == p_]
                 kinds = sorted({g[0] for g in grp})
                 what = ' + '.join(amt_s(kd, sum(a for kk, a, _ in grp if kk == kd)) for kd in kinds)
                 if len(grp) > 1 and len(kinds) == 1: what += ' (' + ' + '.join(amt_s(kinds[0], a).split(' ')[0] for _, a, _ in grp) + ')'
                 head = ('🟢 BUY ' if side == 'buy' else '🔴 SELL ') + what + f' · {nm}: '
                 if p_ is None:
                     rows.append((9.0, head + f"price not noted. Send: price {nm.lower()} {side} and the market cap you typed")); continue
-                fill = p_ / (1 + gap['buy']) if side == 'buy' else p_ * (1 + gap['sell']); far = fill / cur - 1
+                fill = lvl(side, p_); far = fill / cur - 1
                 there = far >= 0 if side == 'buy' else far <= 0
                 dist = 'the chart is there now' if there else f"{abs(far) * 100:.1f}% {'under' if side == 'buy' else 'over'} now"
                 rows.append((abs(far), head + f"fills when the chart is near {capk(fill * JOB_SUP)} ({dist}) · you typed {capk(p_ * JOB_SUP)}"))
                 for kind, a, n in grp:
-                    if n and n[2] and 0 < n[2] - now < 86400:
-                        left = n[2] - now
+                    left = (n.get('e') or 0) - now
+                    if 0 < left < 86400:
                         rows.append((abs(far) + 1e-6, f"⏳ The {amt_s(kind, a)} {side} order ends in " + (f"{left / 3600:.0f}h" if left >= 5400 else f"{left / 60:.0f} min")))
+                    soon = 0 < left <= 3 * 3600; eve = 0 < left <= 14 * 3600 and hour(now) >= 20 and hour(n['e']) < 10 if n.get('e') else False
+                    if f5 is not None and ((soon and n.get('x', 0) < 2) or (eve and not n.get('x'))):
+                        n['x'] = 2 if soon else 1
+                        cards.append((f"⏳ ORDER ENDS SOON: {side.upper()} {amt_s(kind, a)} · {nm}, typed {capk(p_ * JOB_SUP)}, ends about {ct_hm(n['e'])}. "
+                                      f"After that nothing is waiting to {side} there.",
+                                      f"place it again for 1 week · {nm} · at {capk(p_ * JOB_SUP)}",
+                                      'First cancel the old one: Your Limit Orders → Cancel (or let it end). Then:\n' + again(k, nm, side, kind, a, n)))
+                if f5 is None: continue
+                t0 = max(now - since - 300, max((n.get('t') or 0) for _, _, n in grp))   # the candles since the last look, and since the note
+                cs = [y for y in f5 if y[0] >= t0 - 300]
+                ext = (min(((y[3], y[0]) for y in cs if y[3]), default=None) if side == 'buy' else max(((y[2], y[0]) for y in cs if y[2]), default=None))
+                passed = bool(ext) and (ext[0] <= p_ if side == 'buy' else ext[0] >= p_)
+                flag = any(n.get('nm') for _, _, n in grp)
+                if passed and not flag and not did:
+                    for _, _, n in grp: n['nm'] = 1
+                    deep = ext[0] <= fill if side == 'buy' else ext[0] >= fill
+                    went = f"JOB {'dipped' if side == 'buy' else 'rose'} to {capk(ext[0] * JOB_SUP)} at {ct_hm(ext[1])}"
+                    cards.append(((f"🟡 NOT FILLED YET: {went}, past the level where your {nm} {side} usually fills ({capk(fill * JOB_SUP)}). It is still waiting." if deep else
+                                   f"🟡 NOT FILLED, AS EXPECTED: {went}. Your {nm} {side} needs the chart near {capk(fill * JOB_SUP)} "
+                                   f"(you typed {capk(p_ * JOB_SUP)}). It is still waiting."), '', None))
+                elif flag and (cur >= 1.03 * p_ if side == 'buy' else cur <= 0.97 * p_):
+                    for _, _, n in grp: n['nm'] = 0
     if live:
-        for nk in [x for x in d['n'] if x not in seen]: d['n'].pop(nk)
+        d['n'] = {a: b for a, b in d['n'].items() if b}
         st['ol'] = seal(d, key)
-    return '\n'.join(r for _, r in sorted(rows, key=lambda x: x[0])) or None
+    return ('\n'.join(r for _, r in sorted(rows, key=lambda x: x[0])) or None), cards, done
+
+def order_block(cfg, st, bal, px, now, live=True):
+    """Only the lines of orders_run."""
+    return orders_run(cfg, st, bal, px, now, live)[0]
+
+def check_reply(cfg, st, c, px):
+    """The answer to "check <price>": the chart level where an order typed at that price fills, and for a buy what
+    each waiting sale would end with (see tally); for a sell, where its buy-back would sit. Private text."""
+    cur = px.get('JOB'); p_ = c.get('px'); pj = PAIR.get('JOB') or {}
+    if not p_ or not cur or not 0.2 * cur <= p_ <= 5 * cur:
+        return '⚪ CHECK: I could not read that. Send it like: check 870k'
+    tc = cfg.get('trade') or {}; gap = dict(FILL_GAP, **(tc.get('fill_gap') or {})); names = [str(x) for x in (tc.get('names') or [])[:2]]
+    side = c.get('side') or ('buy' if p_ <= cur else 'sell'); cap = lambda x: capk(x * JOB_SUP)
+    fill = p_ / (1 + gap['buy']) if side == 'buy' else p_ * (1 + gap['sell']); far = fill / cur - 1
+    there = far >= 0 if side == 'buy' else far <= 0
+    rows = [f"🔎 CHECK: a {side.upper()} order typed at {cap(p_)}",
+            f"• It fills when the chart is near {cap(fill)} (" + ('the chart is there now' if there else f"{abs(far) * 100:.1f}% {'under' if side == 'buy' else 'over'} now") + ').']
+    if side == 'buy':
+        pots = _ledger(st, _tw_key(cfg)).get('p') or {}
+        solusd = float(pj['priceUsd']) / float(pj['priceNative']) if pj.get('priceNative') else None
+        for ks in sorted(pots):
+            q = pots[ks]; cash = q['u'] + (q['s'] * solusd if solusd else 0)
+            if cash < 5: continue
+            back = q['y'] + cash / p_ * (1 - JUP_FEE); nm = names[int(ks)] if len(names) == 2 and ks in ('0', '1') else f'wallet {int(ks) + 1}'
+            rows.append(f"• {nm}: your waiting cash would buy about {_q(cash / p_ * (1 - JUP_FEE))} JOB. You sold {_q(q['j'])}, so that round trip would end "
+                        f"{_gq(back - q['j'])} JOB ({(back / q['j'] - 1) * 100:+.1f}%).")
+        if len(rows) == 2: rows.append('• No sale is waiting for a buy-back right now.')
+    else:
+        b = p_ * 0.92; bf = b / (1 + gap['buy'])
+        rows.append(f"• A buy-back typed 8% lower is {cap(b)}. That one fills with the chart near {cap(bf)}, so the chart has to fall about "
+                    f"{(1 - bf / fill) * 100:.0f}% after the sell fills.")
+    rows.append('These are estimates from your last fills.')
+    return '\n'.join(rows)
 
 def money_parts(info):
     """The owner's money as the parts that add up to it: ([(dollars, what, detail)], total). Each part is rounded to a
@@ -1870,7 +1969,7 @@ def short_cards(now, px, cards, waiting, money):
         else: facts.append(what); notes.append(do)
     blocks = replies + acts
     if facts and acts: blocks.append('\n'.join(facts))
-    if acts and waiting and waiting.startswith(('🟢', '🔴')): blocks.append(waiting)   # the orders with their prices, under the step too
+    if acts and waiting and waiting.startswith(('🟢', '🔴', '📋 YOUR ORDERS')): blocks.append(waiting)   # the orders with their prices, under the step too
     elif facts and not acts:
         note = next((x for x in notes if x), '')
         blocks.append('\n'.join(['✅ NOTHING TO DO' + note[len('nothing'):]] + facts + ([waiting] if waiting else [])))
@@ -2497,10 +2596,11 @@ def main():
         print('order keeper failed', type(e).__name__)
         if order_asked: ok_msgs = ["⚪ SELL ORDER RULE NOT SET this time\nSomething went wrong on my side. Send the same message again in a few minutes."]
 
-    fl_cards = []
+    fl_cards = []; fl_raw = []
     try:   # the owner's own trades since the last run (private cards; the log says nothing about them)
         if B and not B_at:
-            fl_cards, tw_msgs, ok_msgs = merge_fills(fills(cfg, st, B, px, f5s.get('JOB'), now), tw_msgs, ok_msgs)
+            fl_raw = fills(cfg, st, B, px, f5s.get('JOB'), now)
+            fl_cards, tw_msgs, ok_msgs = merge_fills(fl_raw, tw_msgs, ok_msgs)
     except Exception as e:
         print('own-trade check failed', type(e).__name__)
     # Team and bot moves wait and go out together, at most once an hour; everything else goes out now.
@@ -2516,26 +2616,30 @@ def main():
     gains_asked = any(wants_gains(t) for t in reqs or []) or bool(gains_did)
     try: eod = gains_eod(cfg, st, now)   # the day's coin result, once an evening (private)
     except Exception: eod = None
-    price_did, n_prices, ob = None, None, None
+    price_did, n_prices, ob, o_cards, o_done = None, None, None, [], []
     orders_asked = any((price_cmd(t) or {}).get('list') for t in reqs or [])
-    try:   # the prices of the owner's resting orders (private notes), then the orders in lines for the cards
+    checks = [c for c in (check_cmd(t) for t in reqs or []) if c]
+    try:   # the prices of the owner's resting orders (private notes), then the orders in lines and the cards about them
         price_did, n_prices = price_notes(cfg, st, reqs, px, now)
-        ob = order_block(cfg, st, B, px, now, live=bool(B) and not B_at)
+        fresh_b = bool(B) and not B_at
+        ob, o_cards, o_done = orders_run(cfg, st, B, px, now, live=fresh_b, f5=(f5s.get('JOB') or []) if fresh_b else None, since=chk_since,
+                                         traded={(nm, kind) for kind, nm, _ in fl_raw})
     except Exception as e:
         print('order lines failed', type(e).__name__)
-    print(json.dumps({'order_prices': n_prices, 'price_message': (price_did or '')[:1] or None, 'orders_asked': orders_asked}))
+    print(json.dumps({'order_prices': n_prices, 'price_message': (price_did or '')[:1] or None, 'orders_asked': orders_asked,
+                      'order_cards': len(o_cards), 'check_asked': len(checks)}))
     json.dump(st, open(SF, 'w'))
     status = {n: (round(px[n] * SUP[n]) if px[n] else None) for n in px}
     print(json.dumps({'mcap': status, 'mode': st['mode'], 'alerts': len(al), 'held_for_digest': len(al) - len(al_now), 'digest': bool(news)}))
     asked = bool(reqs) and any(wants_holdings(t) for t in reqs)
     where_asked = bool(reqs) and any(wants_where(t) for t in reqs)
     other = (bool(reqs) and not asked and not where_asked and not lines_asked and not alert_asked and not order_asked and not gains_asked
-             and not orders_asked and not price_did)
+             and not orders_asked and not price_did and not checks)
     print(json.dumps({'gains_message': (gains_did or '')[:1] or None, 'gains_asked': gains_asked, 'gains_evening': bool(eod)}))
     if lines_asked and not any(m.startswith(('✅ LINES', '⚪ LINES')) for m in tw_msgs):   # the tracker did not run this time
         tw_msgs.append("⚪ LINES NOT SET this time\nI could not read the wallets. Send the same message again in a few minutes.")
     amts = {}
-    need_hold = bool((al_now or news or asked or where_asked or fl_cards or tw_msgs or oa_msgs or ok_msgs or os.environ.get('SEND_TEST')) and cfg.get('mine'))
+    need_hold = bool((al_now or news or asked or where_asked or fl_cards or tw_msgs or oa_msgs or ok_msgs or o_cards or os.environ.get('SEND_TEST')) and cfg.get('mine'))
     rest_o = []; buy_o = []
     if need_hold:
         try: rest_o = resting_orders(cfg, st, bal=(lambda a: (B.get(a) or {}).get('JOB')) if B else job_bal)   # coins inside resting sell orders (private)
@@ -2552,7 +2656,9 @@ def main():
     # two-wallet plan come with a "holdings" message.
     money = money_line(info, B_at) if cfg.get('mine') else None
     waiting = ob or waiting_line(open_orders(cfg, st, B))
-    for cards in (fl_cards + oa_msgs + al_now + tw_msgs + ok_msgs, [news] if news else []):
+    if fl_cards and (o_done or ob):   # after a trade: every order, filled or still waiting
+        waiting = '\n'.join(['📋 YOUR ORDERS NOW:'] + o_done + [ob or 'Nothing else is waiting.'])
+    for cards in (fl_cards + oa_msgs + o_cards + al_now + tw_msgs + ok_msgs, [news] if news else []):
         if cards:
             head, body = short_cards(now, px, cards, waiting, money)
             send([head], None, body)
@@ -2561,13 +2667,18 @@ def main():
              where_card(info, cfg, st, B, B_at, ob) or '👛 Could not read your balances this time. Send "where" again in a few minutes.')
     if (orders_asked or price_did) and not (asked or where_asked):   # the resting orders, on request or after a price was noted
         send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (price_did, ob or 'No resting orders right now.') if x))
+    for c in checks[:3]:   # "check 870k": where an order typed there would fill, and what the round trip would end with
+        try: send([f'🕐 {ct_now()}'], None, check_reply(cfg, st, c, px))
+        except SystemExit: raise
+        except Exception as e: print('check reply failed', type(e).__name__)
     if gains_asked or eod:   # coins gained by trading: on request, and once an evening
         gb = eod if eod and not gains_asked else (gains_block(cfg, _ledger(st, _tw_key(cfg)), now, how=True)
                                                   or '🪙 No round trip yet: nothing sold and bought back so far.')
         send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (gains_did, gb) if x))
     if other and not (asked or where_asked):
         send([f'🕐 {ct_now()}', 'Send "where" and I will reply with all your money and what sits where (coins, sell orders, buy orders, cash). '
-                                   'Send "orders" for where each buy and sell order sits. Send "gains" for the JOB you gained by trading, today and in total. '
+                                   'Send "orders" for where each buy and sell order sits. Send "check" and a market cap (like check 870k) to see where an '
+                                   'order typed there would fill. Send "gains" for the JOB you gained by trading, today and in total. '
                                    'Send "alert" and a market cap (like alert 2000000) to set your own JOB alert line; "alerts" lists them. Replies take up to 5 minutes.'])
     if os.environ.get('SEND_TEST'):
         tip = (f"Buy-back prices will be tap-to-copy, like this (JOB in SOL now): ⟦{sig4(float(PAIR['JOB']['priceNative']))}⟧"
