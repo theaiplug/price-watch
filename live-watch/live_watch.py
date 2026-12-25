@@ -1596,22 +1596,32 @@ def short_caps(text):
     """$0.917M -> $917K (how the owner reads JOB's market cap)."""
     return re.sub(r'\$0\.(\d{2,3})M\b', lambda m: f"${round(float('0.' + m[1]) * 1000)}K", text)
 
-def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None, plain=False):
+def jup_boxes(kind, wallet, pay=None, price=None, cap=None, amount=None, plain=False, whole=False):
     """Every box of Jupiter's order form for one step, in the form's own order, one a line, typed values
-    tap-to-copy (the form keeps nothing between visits)."""
+    tap-to-copy (the form keeps nothing between visits): the link, the wallet, both coins (JOB with its address), the
+    order type, the amount (`plain` = just the number; `whole` = it is all the wallet has), the price with its market
+    cap and the chart level where such an order fills, the expiry and what the button should say."""
     rows = ['Fill in the form (tap a value to copy it):' if kind in ('buy', 'sell') else 'In Jupiter (tap a value to copy it):',
             f"🔗 ⟦{JUP}⟧", f"• Wallet: {wallet}"]
-    at = f"• Price: {price}" + (f" (this is {cap})" if cap else '') if price else None
+    near = None
+    try:   # an order fills past its price: a buy with the chart under it, a sell with the chart over it (see FILL_GAP)
+        pv = float(re.sub('[⟦⟧]', '', price or ''))
+        near = capk((pv / (1 + FILL_GAP['buy']) if kind == 'buy' else pv * (1 + FILL_GAP['sell'])) * JOB_SUP) if kind in ('buy', 'sell') else None
+    except ValueError: pass
+    at = f"• Price: {price}" + (f" (this is {cap}" + (f"; it fills when the chart is near {near})" if near else ')') if cap else '') if price else None
     if kind == 'buy':
         coin = pay if pay in ('SOL', 'USDC', 'USDT') else 'SOL or USDC, whichever the sale paid'
         how = (f"⟦{amount}⟧" if amount and plain else
                f"⟦{amount}⟧ (all the {coin} in this wallet" + (', less a little for fees)' if coin == 'SOL' else ')') if amount else
                'all of it but about 0.05 for fees' if coin == 'SOL' else 'MAX')
-        rows += [f"• Sell: {coin}", f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', f"• Amount: {how}", at, '• Expiry: 1W']
+        rows += [f"• Sell: {coin}", f"• Receive: JOB ⟦{GTP['JOB'][2]}⟧", '• Type: Buy the Dip, then Switch', f"• Amount: {how}", at, '• Expiry: 1W',
+                 '• The button should say: Place Buy the Dip']
     elif kind == 'sell':
         how = (f"⟦{amount}⟧" if amount and plain else
+               f"⟦{amount}⟧ (all the JOB in this wallet; MAX gives the same)" if amount and whole else
                f"⟦{amount}⟧ (only the coins that came back. The rest of this wallet stays free, so do not tap MAX)" if amount else 'MAX')
-        rows += ['• Sell: JOB', f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', f"• Amount: {how}", at, '• Expiry: 1W']
+        rows += [f"• Sell: JOB ⟦{GTP['JOB'][2]}⟧", f"• Receive: {pay or 'SOL'}", '• Type: Limit - Take Profit', f"• Amount: {how}", at, '• Expiry: 1W',
+                 '• The button should say: Place Take Profit Sell']
     elif kind == 'edit':
         rows += ['• Your Limit Orders → Edit', at, '• If Edit is refused (the order is part filled): Cancel it, then place it again']
     elif kind == 'cancel':
@@ -2164,12 +2174,13 @@ def fills(cfg, st, B, px, f5, now):
                 pay = 'SOL' if -ds * solusd >= -du else 'USDC'
                 back_j = tr[3] if tr and tr[0] == 'done' else None    # the coins the finished round trip brought back
                 amt = str(math.floor(back_j)) if back_j and w['JOB'] - back_j >= DUST else None   # the wallet keeps other coins free: sell only these
+                all_j = None if amt else str(math.floor(w['JOB']))            # no reserve: the whole wallet, as a number to type
                 if pct and lo:
                     sp = (1 + pct) * lo; mark, cap = f"⟦{p5(sp)}⟧", capk(sp * JOB_SUP)
                     do = f"place a sell order · {nm(k)} · at {cap} ({pct*100:g}% above the 6-hour low)"
-                    boxes = jup_boxes('sell', name(k), pay, mark, cap, amt)
+                    boxes = jup_boxes('sell', name(k), pay, mark, cap, amt or all_j, whole=not amt)
                 else:
-                    do = f"place a sell order · {nm(k)} · at your sell number"; boxes = jup_boxes('sell', name(k), pay, amount=amt)
+                    do = f"place a sell order · {nm(k)} · at your sell number"; boxes = jup_boxes('sell', name(k), pay, amount=amt or all_j, whole=not amt)
             out.append(('bought', name(k), (what, do, boxes)))
     st['fl'] = seal(f, key); st['jg'] = seal(g, key)
     return out
