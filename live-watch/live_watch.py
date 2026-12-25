@@ -32,7 +32,8 @@ Alerts:
 Every Telegram message is a set of short cards (see short_cards): the time with the market caps; per card one line
 saying what happened and, when there is something to do, one 👉 DO line (plus the boxes of a Jupiter step); then the
 owner's money in one line. Team and bot moves wait and go out together, at most once an hour (see digest). A
-"holdings" message to the bot brings the full holdings, the level list and the two-wallet plan.
+"holdings" message to the bot (or the Holdings button) brings the holdings card: the money and its parts, the JOB
+count, every order with its next step, where the coins sit, the gains and the far alert lines.
 
 Levels, the holdings RATIO and the market-cap lines come from the WATCH_CONFIG secret (JSON), never from
 this repo. Coin amounts are never stored in the clear (the last balance reading is kept sealed, as a fall-back;
@@ -342,33 +343,6 @@ def my_holdings(cfg, px, amts=None, resting=None, bal=None, buying=None, asof=No
 
 COST = {'CHUMP': 0.015, 'JOB': 0.012}   # rough cost of one trade (fee + slippage), used only for the buy-back estimate
 
-def plan_lines(cfg, st, px, amts):
-    """How many coins each open level means, worked out from the live totals. Private text: never logged.
-    Config: "slices": {"JOB": [0.15, 0.25, 0.25]} = share of the full position sold at each sell level (shares, not amounts);
-    optional "sold_px": {"CHUMP": {"0": 0.00133}} = the price a sell was really made at, when it differs from the level."""
-    def q(x): return f'{x/1e6:.2f}M' if x >= 1e6 else f'{x/1e3:.0f}K'
-    out = []
-    for n in ('CHUMP', 'JOB'):
-        sl, have = (cfg.get('slices') or {}).get(n), amts.get(n)
-        if not sl or not have or not px.get(n): continue
-        sells, rebuys = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
-        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
-        gone = sum(sl[i] for i in hit if i not in rb and i < len(sl))   # sold and not bought back yet
-        if gone >= 0.95: continue
-        base = have / (1 - gone)
-        rows = []
-        for i, lv in enumerate(sells):
-            if i in hit or i >= len(sl): continue
-            c = sl[i] * base
-            rows.append(f'• Sell {q(c)} {n} ({100*c/have:.0f}% of what you hold) at ${lv*SUP[n]/1e6:.2f}M ≈ ${c*lv:,.0f}')
-        for i in sorted(hit):
-            if i in rb or i >= len(rebuys) or i >= len(sl): continue
-            spx = ((cfg.get('sold_px') or {}).get(n) or {}).get(str(i)) or sells[i]
-            cash = sl[i] * base * spx * (1 - COST[n])
-            rows.append(f'• Buy back about {q(cash*(1-COST[n])/rebuys[i])} {n} at ${rebuys[i]*SUP[n]/1e6:.3g}M (needs about ${cash:,.0f})')
-        if rows: out.append('\n'.join(rows))
-    return ('📋 Your levels\n' + '\n'.join(out)) if out else None
-
 def copy_spans(text):
     """A value written as ⟦value⟧ becomes a tap-to-copy value in Telegram. Returns the text without the marks and
     the Telegram entity list (offsets count UTF-16 units, as Telegram does)."""
@@ -379,7 +353,7 @@ def copy_spans(text):
         plain += part
     return plain, ents
 
-KEYS = ('Where', 'Orders', 'Gains')   # buttons under the chat: a tap sends the word, and the next run answers it
+KEYS = ('Holdings', 'Orders', 'Gains')   # buttons under the chat: a tap sends the word, and the next run answers it
 
 def send(lines, private=None, top=None):
     """lines[0] is the time line. `top` (the owner's holdings) goes right under it, before the alerts;
@@ -572,21 +546,6 @@ def owner_alerts(cfg, st, px, f5s, cmds, now, since=600):
                 elif x.get('f') and mc <= 0.97 * x['c']: x['f'] = 0
     st['oa'] = seal(s, key)
     return msgs, did, sum(len(v or []) for v in L.values())
-
-def levels_line(cfg, st, px):
-    """Where each coin sits against the next sell alert and any armed buy-back alert (levels only, no amounts)."""
-    out = []
-    for n in ('CHUMP', 'JOB'):
-        if not px.get(n): continue
-        s, r = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
-        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
-        part = f"{n} ${px[n]*SUP[n]/1e6:.2f}M"
-        nxt = [s[i] for i in range(len(s)) if i not in hit]
-        if nxt: part += f" · next sell alert ${nxt[0]*SUP[n]/1e6:.2f}M ({(nxt[0]/px[n]-1)*100:+.0f}%)"
-        armed = [r[i] for i in range(len(r)) if i in hit and i not in rb]
-        if armed: part += f" · buy-back alert ${max(armed)*SUP[n]/1e6:.3g}M ({(max(armed)/px[n]-1)*100:+.0f}%)"
-        out.append(part)
-    return '\n'.join(out)
 
 def ct_now():
     # America/Chicago: CST (UTC-6) from the first Sunday of Nov to the second Sunday of Mar, else CDT (UTC-5)
@@ -1719,6 +1678,7 @@ def waiting_line(orders):
 # fill when the chart touches it: a buy fills with the chart about this far UNDER its price, a sell about this far OVER
 # (measured on fills; trade.fill_gap overrides). The order service keeps prices off the chain, so they are noted here.
 FILL_GAP = {'buy': 0.028, 'sell': 0.012}
+ORD = []   # this run's resting orders as plain facts, set by orders_run for orders_card (memory only: never saved or printed)
 JUP_FEE = 0.003   # the order service's own cut of a fill, about
 NEAR_GAP = 3600   # seconds between two "not filled" notes about the same order
 
@@ -1795,7 +1755,7 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
     (once, armed again 3% away, and not more than once an hour); an order ends within 3 hours (and the evening before, when it ends by the next
     morning), with the boxes to place it again; an order is gone though nothing was traded.
     Private text: Telegram only, never printed."""
-    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; cur = px.get('JOB')
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; cur = px.get('JOB'); ORD.clear()
     if len(ws) < 2 or not bal or not cur: return None, [], []
     key = _tw_key(cfg); va = (unseal(st.get('ok') or '', key) or {}).get('va') or {}
     d = _notes(st, key); gap = dict(FILL_GAP, **(tc.get('fill_gap') or {}))
@@ -1811,8 +1771,9 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
     rows = []; cards = []; done = []
     for k in (0, 1):
         v = bal.get(va.get(str(k)) or '')
-        if v is None: continue                                                 # this wallet's orders were not read: its notes stay
         nm = names[k] if len(names) == 2 and names[k] else f'wallet {k+1}'
+        if v is None:                                                          # this wallet's orders were not read: its notes stay
+            ORD.append({'k': k, 'nm': nm, 'side': 'unread', 'far': 9.0}); continue
         for side in ('sell', 'buy'):
             real = sorted(((kind, a) for kind, a in v.get('ord') or [] if (kind == 'JOB') == (side == 'sell')), key=lambda x: -x[1])
             nk = f'{k}{side[0]}'; notes = list(d['n'].get(nk) or []); used = []; got = []
@@ -1847,14 +1808,17 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
                 if len(grp) > 1 and len(kinds) == 1: what += ' (' + ' + '.join(amt_s(kinds[0], a).split(' ')[0] for _, a, _ in grp) + ')'
                 head = ('🟢 BUY ' if side == 'buy' else '🔴 SELL ') + what + f' · {nm}: '
                 if p_ is None:
+                    ORD.append({'k': k, 'nm': nm, 'side': side, 'what': what, 'n': len(grp), 'p': None, 'fill': None, 'far': 9.0, 'there': False, 'ends': []})
                     rows.append((9.0, head + f"price not noted. Send: price {nm.lower()} {side} and the market cap you typed")); continue
                 fill = lvl(side, p_); far = fill / cur - 1
                 there = far >= 0 if side == 'buy' else far <= 0
+                ORD.append({'k': k, 'nm': nm, 'side': side, 'what': what, 'n': len(grp), 'p': p_, 'fill': fill, 'far': far, 'there': there, 'ends': []})
                 dist = 'the chart is there now' if there else f"{abs(far) * 100:.1f}% {'under' if side == 'buy' else 'over'} now"
                 rows.append((abs(far), head + f"fills when the chart is near {capk(fill * JOB_SUP)} ({dist}) · you typed {capk(p_ * JOB_SUP)}"))
                 for kind, a, n in grp:
                     left = (n.get('e') or 0) - now
                     if 0 < left < 86400:
+                        ORD[-1]['ends'].append((amt_s(kind, a), left))
                         rows.append((abs(far) + 1e-6, f"⏳ The {amt_s(kind, a)} {side} order ends in " + (f"{left / 3600:.0f}h" if left >= 5400 else f"{left / 60:.0f} min")))
                     soon = 0 < left <= 3 * 3600; eve = 0 < left <= 14 * 3600 and hour(now) >= 20 and hour(n['e']) < 10 if n.get('e') else False
                     if f5 is not None and ((soon and n.get('x', 0) < 2) or (eve and not n.get('x'))):
@@ -1888,6 +1852,82 @@ def order_block(cfg, st, bal, px, now, live=True):
     """Only the lines of orders_run."""
     return orders_run(cfg, st, bal, px, now, live)[0]
 
+def orders_card(cfg, bal):
+    """The owner's resting orders for the holdings card and the "orders" reply (from ORD, set by orders_run in this
+    run): sells, then buys, nearest to filling first, numbered, one fact a line: who sells what, the chart level where
+    it fills and the price typed, when it ends, and what follows its fill. A sell is followed by its buy-back, typed
+    `back` (8%) under the sell's typed price: about the number its fill card will carry. It always says whether a buy
+    order exists, and names a trading wallet that holds cash with no buy order. Private text: never printed."""
+    tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
+    if len(ws) < 2 or not bal: return None
+    names = [str(x) for x in (tc.get('names') or [])[:2]]
+    nm = lambda k: names[k] if len(names) == 2 and names[k] else f'wallet {k+1}'
+    back = tc.get('back', 0.08); gap = dict(FILL_GAP, **(tc.get('fill_gap') or {})); cap = lambda x: capk(x * JOB_SUP)
+    ends = lambda left: f"{left / 3600:.0f}h" if left >= 5400 else f"{left / 60:.0f} min"
+    has = {sd: any(o['side'] == sd for o in ORD) for sd in ('sell', 'buy')}
+    unread = [o['nm'] for o in ORD if o['side'] == 'unread']   # a wallet whose orders were not read: say so, and claim nothing about it
+    idle = []
+    for k in (0, 1):   # cash in a trading wallet that no buy order is using
+        if any(o['k'] == k and o['side'] == 'buy' for o in ORD): continue
+        w = bal.get(ws[k]) or {}; usd = w.get('USD') or 0; sol = (w.get('SOL') or 0) + (w.get('WSOL') or 0)
+        cash = ' + '.join(x for x in ((f"${usd:,.0f}" if usd >= 10 else ''), (f"{sol:.2f} SOL" if sol >= 1 else '')) if x)
+        if cash: idle.append(f"• {nm(k)} holds {cash} with no buy order")
+    out = [f"⚪ {x}'s orders were not read this time. Tap Orders in a few minutes." for x in unread]
+    if not (has['sell'] or has['buy']) and not unread: out.append('\n'.join(['📋 ORDERS: none waiting right now.'] + idle))
+    for side, mark, verb in (('sell', '🔴', 'sells'), ('buy', '🟢', 'buys with')):
+        mine = sorted((o for o in ORD if o['side'] == side), key=lambda o: abs(o['far']))
+        if not mine:
+            if unread or not (has['sell'] or has['buy']): continue
+            if side == 'buy':
+                out.append('\n'.join(['🛒 BUY ORDERS: none right now.'] + idle
+                                     + (['When a sell fills, I send the exact steps for its buy-back.'] if has['sell'] else [])))
+            elif has['buy']: out.append('🔴 SELL ORDERS: none right now.')
+            continue
+        cnt = sum(o['n'] for o in mine)   # orders of one wallet at one price are one numbered entry
+        rows = [f"{mark} {cnt} {side.upper()} ORDER{'S' * (cnt > 1)}" + (' (nearest first)' if len(mine) > 1 else '')]
+        for i, o in enumerate(mine):
+            if i: rows.append('')
+            rows.append(f"{i + 1}. {o['nm']} {verb} {o['what']}")
+            if o['p'] is None:
+                rows.append(f"Price not noted. Send: price {o['nm'].lower()} {side} and the market cap you typed"); continue
+            rows.append(f"Fills near {cap(o['fill'])} (" + ('the chart is there now' if o['there'] else f"{o['far'] * 100:+.1f}%") + f") · you typed {cap(o['p'])}")
+            for what, left in o['ends']:
+                rows.append((f"⏳ The {what} part ends" if o['n'] > 1 else '⏳ Ends') + f" in {ends(left)} if it does not fill")
+            if side == 'sell':
+                b = o['p'] * (1 - back)
+                rows.append(f"After it fills: buy back with the chart near {cap(b / (1 + gap['buy']))} (you type about {cap(b)})")
+            else: rows.append('After it fills: I send its next sell number.')
+        out.append('\n'.join(rows))
+        if side == 'buy' and idle: out.append('\n'.join(idle))
+    return '\n\n'.join(out) or None
+
+def far_lines(cfg, st, px, job_all=None):
+    """The owner's far alert lines (config "sells" and armed "rebuys": alerts only, no order rests there), next first:
+    how far each is and, for JOB, the share of the whole position the config gives it ("slices"), worked out on ALL
+    the owner's JOB today (`job_all`, coins in orders included). Levels and shares come from the private config.
+    Private text: never printed."""
+    rows = []
+    for n in ('JOB', 'CHUMP'):
+        if not px.get(n): continue
+        s, r = (cfg.get('sells') or {}).get(n, []), (cfg.get('rebuys') or {}).get(n, [])
+        sl = ((cfg.get('slices') or {}).get(n) or []) if n == 'JOB' else []
+        hit, rb = st.get('hit', {}).get(n, []), st.get('rb', {}).get(n, [])
+        away = lambda lv: f"({(lv / px[n] - 1) * 100:+.0f}%)"
+        gone = sum(sl[i] for i in hit if i not in rb and i < len(sl))
+        base = job_all / (1 - gone) if job_all and gone < 0.95 else None
+        first = True
+        for i, lv in enumerate(s):
+            if i in hit: continue
+            share = ''
+            if i < len(sl):
+                share = f": sell {sl[i]:.0%}" + (' of all your JOB' if first else '') + (f" ({_q(sl[i] * base)} today)" if base else '')
+            elif first: share = ': sell alert'
+            rows.append(f"• {n} {capk(lv * SUP[n])} {away(lv)}" + share); first = False
+            if n != 'JOB': break                                   # the coin that is not traded: its next line only
+        armed = [r[i] for i in range(len(r)) if i in hit and i not in rb]
+        if armed: rows.append(f"• {n} {capk(max(armed) * SUP[n])} {away(max(armed))}: buy-back alert")
+    return '\n'.join(['🚀 FAR ALERT LINES (alerts only, not orders)'] + rows) if rows else None
+
 def check_reply(cfg, st, c, px):
     """The answer to "check <price>": the chart level where an order typed at that price fills, and for a buy what
     each waiting sale would end with (see tally); for a sell, where its buy-back would sit. Private text."""
@@ -1918,32 +1958,41 @@ def check_reply(cfg, st, c, px):
     return '\n'.join(rows)
 
 def money_parts(info):
-    """The owner's money as the parts that add up to it: ([(dollars, what, detail)], total). Each part is rounded to a
-    dollar first, so the list always adds up to the total that every card shows."""
+    """The owner's money as the parts that add up to it: ([(dollars, what)], total). Each part is rounded to a dollar
+    first, so the list always adds up to the total that every card shows."""
     job, chump = info.get('job') or (0, 0), info.get('chump') or (0, 0)
-    parts = [(round(job[1]), 'JOB free in your wallets', f"{job[0]/1e6:.3f}M JOB"),
-             (round(info['rest']), 'JOB locked in your sell orders', f"{_q(info.get('rest_coins') or 0)} JOB"),
-             (round(info['buy']), 'cash locked in your buy orders', info.get('buy_text') or ''),
-             (round(info['cash']), 'loose cash in your wallets', ''),
-             (round(chump[1]), 'CHUMP', f"{chump[0]/1e6:.3f}M")]
+    m3 = lambda x: f"{x/1e6:.3f}M" if x >= 1e6 else _q(x)
+    parts = [(round(job[1]), f"{m3(job[0])} JOB free in your wallets"),
+             (round(info['rest']), f"{m3(info.get('rest_coins') or 0)} JOB in your sell orders"),
+             (round(info['buy']), 'cash in your buy orders' + (f" ({info['buy_text']})" if 'SOL' in (info.get('buy_text') or '') else '')),
+             (round(info['cash']), 'loose cash in your wallets'),
+             (round(chump[1]), 'CHUMP')]
     parts = [x for x in parts if x[0] >= 1]
     return parts, sum(x[0] for x in parts)
 
 def money_line(info, asof=None):
     """The owner's money in one line: ONE figure, everything counted, under the same name on every card (private:
     Telegram only, never printed)."""
-    if not info: return '💰 ALL YOUR MONEY: not read this time. Send "where" in a few minutes.'
+    if not info: return '💰 ALL YOUR MONEY: not read this time. Tap Holdings in a few minutes.'
     return (f"💰 ALL YOUR MONEY: ${money_parts(info)[1]:,}" + (f" without {' and '.join(info['missed'])} (not read this time)" if info['missed'] else '')
-            + (f" as of {ct_hm(asof)}" if asof else '') + ' · send "where" for what sits where')
+            + (f" as of {ct_hm(asof)}" if asof else '') + ' · tap Holdings for what sits where')
 
-def where_card(info, cfg, st, bal, asof=None, ob=None):
-    """What sits where: the total, the parts that add up to it, and each wallet with its free coins and its resting
-    orders. Sent when the owner asks ("where", or with "holdings"). Private text: Telegram only, never printed."""
+def where_card(info, cfg, st, bal, asof=None, oc=None, far=None, extra=None):
+    """The holdings card, sent when the owner asks ("holdings", "where" or the Holdings button): the total and the
+    parts that add up to it, the JOB count (free and in orders together), every resting order with its next step
+    (`oc`, see orders_card), where the JOB sits wallet by wallet, the coins gained by trading and the far alert
+    lines (`far`, see far_lines). What changes least comes last. Private text: Telegram only, never printed."""
     if not info: return None
     parts, total = money_parts(info)
+    job = (info.get('job') or (0, 0))[0]; rest = info.get('rest_coins') or 0
+    m3 = lambda x: f"{x/1e6:.3f}M" if x >= 1e6 else _q(x)
     rows = [f"💰 ALL YOUR MONEY: ${total:,}" + (f" without {' and '.join(info['missed'])} (not read this time)" if info['missed'] else '')
             + (f" as of {ct_hm(asof)}" if asof else ''),
-            'It is made of these parts (they add up):'] + [f"• ${v:,} · {what}" + (f" ({d})" if d else '') for v, what, d in parts]
+            'These parts add up to it:'] + [f"• ${v:,} · {what}" for v, what in parts]
+    if job + rest >= 1 and 'JOB' not in info['missed']:
+        rows.append(f"🪙 ALL YOUR JOB: {m3(job + rest)}" + (' (free + in sell orders)' if rest >= 1 else ''))
+    if info['rest'] >= 1 or info['buy'] >= 1: rows.append('🔒 What is in orders is still yours. Your wallet app does not show it.')
+    if oc: rows += ['', oc]
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
     if bal and len(ws) == 2:
         names = [str(x) for x in (tc.get('names') or [])[:2]]
@@ -1951,19 +2000,19 @@ def where_card(info, cfg, st, bal, asof=None, ob=None):
         for k in (0, 1):
             nm = names[k] if len(names) == 2 and names[k] else f'wallet {k+1}'
             mine = [o for o in orders if o[0] == nm]
-            sell = ' + '.join(f"{_q(o[3])} JOB" for o in mine if o[1] == 'sell')
+            sell = sum(o[3] for o in mine if o[1] == 'sell')
             buy = ' + '.join((f"{o[3]:.2f} SOL" if o[2] == 'SOL' else f"${o[3]:,.0f}") for o in mine if o[1] == 'buy')
-            free = (bal.get(ws[k]) or {}).get('JOB') or 0
-            by.append(f"• {nm}: " + ' · '.join(x for x in ((f"{_q(free)} JOB free" if free >= 1 else 'no JOB free'),
-                      (f"sell order{'s' * (sell.count('+') > 0)} {sell}" if sell else ''), (f"buy order{'s' * (buy.count('+') > 0)} {buy}" if buy else '')) if x))
+            w = bal.get(ws[k]) or {}; free = w.get('JOB') or 0; usd = w.get('USD') or 0
+            by.append(f"• {nm}: " + ' · '.join(x for x in ((f"{_q(free)} free" if free >= 1 else '0 free'), (f"{_q(sell)} in sell orders" if sell >= 1 else ''),
+                      (f"{buy} in buy orders" if buy else ''), (f"${usd:,.0f} cash" if usd >= 10 else '')) if x))
         other = sum((bal.get(w) or {}).get('JOB') or 0 for w in ((cfg.get('mine') or {}).get('JOB') or []) if w not in ws)
-        if other >= 1: by.append(f"• Your other wallets: {_q(other)} JOB free")
-        rows += ['📍 By wallet:'] + by
-    if info['rest'] >= 1 or info['buy'] >= 1: rows.append('🔒 What is locked in orders is still yours. Your wallet app does not show it.')
-    if ob: rows += ['', ob]                                     # each order: where it really fills, and the price typed (see order_block)
-    try: gb = gains_block(cfg, _ledger(st, _tw_key(cfg)), time.time(), how=True)   # coins, apart from the money list
+        if other >= 1: by.append(f"• Your other wallets: {_q(other)} free")
+        rows += ['', f"📍 WHERE YOUR {m3(job + rest)} JOB SITS"] + by
+    try: gb = gains_block(cfg, _ledger(st, _tw_key(cfg)), time.time())   # coins, apart from the money list
     except Exception: gb = None
     if gb: rows += ['', gb]
+    if far: rows += ['', far]
+    if extra: rows += ['', extra]
     return '\n'.join(rows)
 
 def short_cards(now, px, cards, waiting, money):
@@ -2662,12 +2711,10 @@ def main():
         except Exception: buy_o = []
     info = {}
     hold = my_holdings(cfg, px, amts, rest_o, B, buy_o, B_at, info) if need_hold else None
-    plan = plan_lines(cfg, st, px, amts) if hold else None
-    print(json.dumps({'holdings_line': bool(hold), 'plan_lines': bool(plan), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
+    print(json.dumps({'holdings_line': bool(hold), 'my_wallets': {n: len(v) for n, v in (cfg.get('mine') or {}).items()},
                       'owner_messages': None if reqs is None else len(reqs), 'holdings_asked': asked}))
     # Layout: short cards. The time line with the market caps; per card what happened and, when there is something
-    # to do, the one thing to do; then the owner's money in one line. The full holdings, the level list and the
-    # two-wallet plan come with a "holdings" message.
+    # to do, the one thing to do; then the owner's money in one line. The holdings card comes with a "holdings" message.
     money = money_line(info, B_at) if cfg.get('mine') else None
     waiting = ob or waiting_line(open_orders(cfg, st, B))
     if fl_cards and (o_done or ob):   # after a trade: every order, filled or still waiting
@@ -2676,11 +2723,18 @@ def main():
         if cards:
             head, body = short_cards(now, px, cards, waiting, money)
             send([head], None, body)
-    if asked or where_asked:   # what sits where; with "holdings" also the level list and the two-wallet plan
-        send([f'🕐 {ct_now()}'] + ([levels_line(cfg, st, px)] if asked else []), ('\n\n'.join(x for x in (tw_status, plan) if x) or None) if asked else None,
-             where_card(info, cfg, st, B, B_at, ob) or '👛 Could not read your balances this time. Send "where" again in a few minutes.')
+    oc = None
+    if asked or where_asked or orders_asked or price_did:
+        try: oc = orders_card(cfg, B)   # every resting order with its next step (private)
+        except Exception as e: print('order card failed', type(e).__name__)
+    if asked or where_asked:   # the holdings card: the money, the JOB count, the orders, where the coins sit, gains, far lines
+        try: far = far_lines(cfg, st, px, ((info.get('job') or (0, 0))[0] + (info.get('rest_coins') or 0)) if info else None)
+        except Exception: far = None
+        send([f'🕐 {ct_now()}' + ''.join(f" · {n} {capk(px[n] * SUP[n])}" for n in ('JOB', 'CHUMP') if px.get(n))], None,
+             where_card(info, cfg, st, B, B_at, oc or ob, far, None if any(o['side'] in ('sell', 'buy') for o in ORD) else tw_status)
+             or '👛 Could not read your balances this time. Tap Holdings again in a few minutes.')
     if (orders_asked or price_did) and not (asked or where_asked):   # the resting orders, on request or after a price was noted
-        send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (price_did, ob or 'No resting orders right now.') if x))
+        send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (price_did, oc or ob or 'No resting orders right now.') if x))
     for c in checks[:3]:   # "check 870k": where an order typed there would fill, and what the round trip would end with
         try: send([f'🕐 {ct_now()}'], None, check_reply(cfg, st, c, px))
         except SystemExit: raise
@@ -2690,7 +2744,7 @@ def main():
                                                   or '🪙 No round trip yet: nothing sold and bought back so far.')
         send([f'🕐 {ct_now()}'], None, '\n'.join(x for x in (gains_did, gb) if x))
     if other and not (asked or where_asked):
-        send([f'🕐 {ct_now()}', 'Send "where" and I will reply with all your money and what sits where (coins, sell orders, buy orders, cash). '
+        send([f'🕐 {ct_now()}', 'Tap Holdings (or send "holdings") and I reply with all your money, your JOB count and what sits where (coins, sell orders, buy orders, cash). '
                                    'Send "orders" for where each buy and sell order sits. Send "check" and a market cap (like check 870k) to see where an '
                                    'order typed there would fill. Send "gains" for the JOB you gained by trading, today and in total. '
                                    'Send "alert" and a market cap (like alert 2000000) to set your own JOB alert line; "alerts" lists them. Replies take up to 5 minutes.'])
