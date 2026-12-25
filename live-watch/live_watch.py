@@ -1805,7 +1805,8 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
         for side in ('sell', 'buy'):
             real = sorted(((kind, a) for kind, a in v.get('ord') or [] if (kind == 'JOB') == (side == 'sell')), key=lambda x: -x[1])
             nk = f'{k}{side[0]}'; notes = list(d['n'].get(nk) or []); used = []; got = []
-            did = (nm, 'sold' if side == 'sell' else 'bought') in traded
+            did = any(kd == ('sold' if side == 'sell' else 'bought') and (str(w_).lower() == nm.lower() or str(w_).lower().startswith(nm.lower() + ' ('))
+                      for w_, kd in traded)                                    # fills() names a wallet with its address ends after the name
             for kind, a in real:
                 fit = sorted((n for n in notes if not any(n is u for u in used) and (ref(n) is None or ref(n) >= a * 0.999)),
                              key=lambda n: (ref(n) is None, (ref(n) or 0) - a))
