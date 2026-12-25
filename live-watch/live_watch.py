@@ -1720,6 +1720,7 @@ def waiting_line(orders):
 # (measured on fills; trade.fill_gap overrides). The order service keeps prices off the chain, so they are noted here.
 FILL_GAP = {'buy': 0.028, 'sell': 0.012}
 JUP_FEE = 0.003   # the order service's own cut of a fill, about
+NEAR_GAP = 3600   # seconds between two "not filled" notes about the same order
 
 def _cap_px(tok):
     """A JOB price from a price ('0.000913') or from a market cap ('855k', '$950K', '1.02m', '950000'). None if unreadable."""
@@ -1791,7 +1792,7 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
     this run explains it (`traded` = this run's own trades as (wallet name, 'sold' | 'bought')), else at the second
     look without it.
     The cards (only with `f5`, the 5-minute candles): the chart passed an order's typed price and it did not fill
-    (once, armed again 3% away); an order ends within 3 hours (and the evening before, when it ends by the next
+    (once, armed again 3% away, and not more than once an hour); an order ends within 3 hours (and the evening before, when it ends by the next
     morning), with the boxes to place it again; an order is gone though nothing was traded.
     Private text: Telegram only, never printed."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]; cur = px.get('JOB')
@@ -1868,8 +1869,9 @@ def orders_run(cfg, st, bal, px, now, live=True, f5=None, since=600, traded=()):
                 ext = (min(((y[3], y[0]) for y in cs if y[3]), default=None) if side == 'buy' else max(((y[2], y[0]) for y in cs if y[2]), default=None))
                 passed = bool(ext) and (ext[0] <= p_ if side == 'buy' else ext[0] >= p_)
                 flag = any(n.get('nm') for _, _, n in grp)
-                if passed and not flag and not did:
-                    for _, _, n in grp: n['nm'] = 1
+                quiet = now - max((n.get('nt') or 0) for _, _, n in grp) < NEAR_GAP     # one such note an hour for an order is enough
+                if passed and not flag and not did and not quiet:
+                    for _, _, n in grp: n['nm'] = 1; n['nt'] = now
                     deep = ext[0] <= fill if side == 'buy' else ext[0] >= fill
                     went = f"JOB {'dipped' if side == 'buy' else 'rose'} to {capk(ext[0] * JOB_SUP)} at {ct_hm(ext[1])}"
                     cards.append(((f"🟡 NOT FILLED YET: {went}, past the level where your {nm} {side} usually fills ({capk(fill * JOB_SUP)}). It is still waiting." if deep else
