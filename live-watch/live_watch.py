@@ -1328,7 +1328,7 @@ def order_keeper(cfg, st, px, f5, cmds, now, bal=job_bal, cash=None):
     """Keeps a resting sell order's price current. Each trading wallet can have a rule "its sell order stands N% above
     JOB's 6-hour low" (set with order_cmd; kept sealed, like the tracker's notes). While the tracker reads that wallet
     as a RESTING SELL ORDER, this works out the price the rule gives now (5-minute candle lows of the last 6 hours)
-    and, when it differs from the price last given by "trade": {"keeper": {"move": 0.01}} (1%) or more and no card went
+    and, when it differs from the price last given by "trade": {"keeper": {"move": 0.04}} (4%) or more and no card went
     out for that wallet in the last "gap_min" (30) minutes, sends one card with the new price to type.
     With the wallet's order account known (a "... vault <address>" message; the address is kept sealed), an order counts
     as waiting while that account holds JOB, so an order for only part of the wallet is kept too; and when such an
@@ -1337,7 +1337,7 @@ def order_keeper(cfg, st, px, f5, cmds, now, bal=job_bal, cash=None):
     Returns (private messages, what the owner's message did or None, how many wallets have a rule)."""
     tc = cfg.get('trade') or {}; ws = list(tc.get('wallets') or [])[:2]
     if len(ws) < 2: return [], None, 0
-    kc = tc.get('keeper') or {}; move, gap = kc.get('move', 0.01), kc.get('gap_min', 30) * 60
+    kc = tc.get('keeper') or {}; move, gap = kc.get('move', 0.04), kc.get('gap_min', 30) * 60
     key = _tw_key(cfg); o = unseal(st.get('ok') or '', key) or {'v': 1, 'w': {}}
     va = o.setdefault('va', {})   # wallet number -> its order account
     cash = cash or stable_bal; back = tc.get('back', 0.08)
