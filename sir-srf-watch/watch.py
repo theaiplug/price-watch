@@ -3,6 +3,7 @@
 
 Alerts
   - MOVE             market cap is 25% (SIR) / 35% (SRF) away from the last price card
+  - LINE             SRF's market cap crosses one of LINES; the same line stays quiet until the price is 5% back
   - BIG HOLDER OUT   a top-20 holder's balance falls 20%+ and by 0.25% / 0.5%+ of the supply
   - WATCHED WALLET   a named SRF wallet or the token lock changes
   - UNLOCK           3 days, 1 day and 1 hour before the lock ends, and when it ends
@@ -22,6 +23,7 @@ SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
 CT = ZoneInfo('America/Chicago')
 SIR, SRF = '9D1vMKCHxfQBju7bqTCMuYQTetGdkRZT4NZ3buHUpump', 'CvtYdhk24Wt33Mq6AB2ZiwP3GFvE388o9nv8ETFWxdz2'
 COIN = {'SIR': dict(mint=SIR, move=.25, min_pct=.25), 'SRF': dict(mint=SRF, move=.35, min_pct=.5)}
+LINES = {'SRF': tuple(float(x) for x in os.environ.get('SRF_LINES', '').split())}  # market caps, e.g. "10000 20000"; none set = no line alerts
 ENGINE = {'faucet': '6Hk8DBCo4XBVBVQSCcLEDZfTqU6bRdP6GxL5pVtVpump', 'SAM': 'EsFhxXxbuvWbNUVbhmdXkCfVXV9n69ULfrHVBmiPCMmE'}
 WALLETS = {'7XTcGUHf8vYp7MtRVVHrkBzbKxvnFjnjtwB6jpecsLGz': 'the dev wallet',
            '54bgtXFH6FfeYjffuXSaXsaUjCmohhZyfQYEMs4qikr2': 'the wallet that funded the dev'}
@@ -132,6 +134,13 @@ def check(st, now, M, P, F, B, W, tops):
         r = ref.setdefault(n, m['mc']); ch = m['mc'] / r - 1
         if abs(ch) >= c['move']:
             al.append(f"{'🚀' if ch > 0 else '🔻'} {n} {'UP' if ch > 0 else 'DOWN'} {abs(ch)*100:.0f}%\n{usd(r)} → {usd(m['mc'])} market cap"); ref[n] = m['mc']
+        for x in LINES.get(n, ()):   # side +1 above, -1 below; changes back only once 5% past the line
+            side, k = st.setdefault('side', {}), f'{n}{x:.0f}'
+            if k not in side: side[k] = 1 if m['mc'] >= x else -1; continue
+            up, down = m['mc'] >= x * (1.05 if side.get(k + 'hit') else 1), m['mc'] <= x * (.95 if side.get(k + 'hit') else 1)
+            if (side[k] < 0 and up) or (side[k] > 0 and down):
+                side[k] *= -1; side[k + 'hit'] = 1
+                al.append(f"🎯 {n} {'ABOVE' if side[k] > 0 else 'BELOW'} YOUR {usd(x).replace('.0K', 'K')} LINE\n{usd(m['mc'])} market cap now")
         old, sup = st.setdefault('top', {}).setdefault(n, {}), m['mc'] / m['px']
         for a, owner in tops.get(n, {}).items():
             if B is None or a not in B: continue
