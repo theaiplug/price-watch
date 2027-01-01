@@ -15,6 +15,7 @@ permissions:
 concurrency: sir-srf-watch
 jobs:
   watch:
+    if: false   # off at the owner's request (Jan 1): rotation alerts only
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -39,6 +40,7 @@ jobs:
           key: sir-srf-state-${{ github.run_id }}
   # Pretend money only. A separate job with its own state, so it can never touch the alerts above.
   practice-bot:
+    if: false   # off at the owner's request (Jan 1): rotation alerts only
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -61,6 +63,7 @@ jobs:
           key: srf-paper-${{ github.run_id }}
   # DexScreener payments and boosts, SIR campaigns. Its own job and state too.
   team-moves:
+    if: false   # off at the owner's request (Jan 1): rotation alerts only
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -128,6 +131,7 @@ jobs:
           key: srf-rotate-${{ github.run_id }}
   # FOMO app wallets buying or selling SRF.
   fomo-wallets:
+    if: false   # off at the owner's request (Jan 1): rotation alerts only
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
