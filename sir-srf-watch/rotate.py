@@ -24,13 +24,15 @@ def trades(pool):
 
 
 def crossed(A, B, now):
-    """Wallets that sold A and then bought B within an hour, in the last hour: {wallet: dollars moved}."""
-    def side(T, buy):
-        net = {}
-        for t, who, b, v in T: net.setdefault(who, [0., 0., []]); net[who][0 if b == buy else 1] += v; net[who][2].append(t) if b == buy else None
-        return {k: (x - y, ts) for k, (x, y, ts) in net.items() if x - y >= 10 and y < .5 * x and k not in SKIP}
-    sold, got = side(A, False), side(B, True)
-    return {k: min(sold[k][0], got[k][0]) for k in sold.keys() & got.keys() if any(0 <= tb - ts <= HOUR for ts in sold[k][1] for tb in got[k][1]) and max(got[k][1]) >= now - HOUR}
+    """Wallets that bought B in the last hour and had sold A in the hour before that buy: {wallet: dollars moved}.
+    Older trades do not count against them, back-and-forth wallets are left out."""
+    out = {}
+    for who in {x[1] for x in B if x[2] and x[0] >= now - HOUR} - SKIP:
+        mine = lambda T, a, b, buy: sum(v for t, k, side, v in T if k == who and a <= t <= b and side == buy)
+        times = [x[0] for x in B if x[1] == who and x[2] and x[0] >= now - HOUR]; a, b = min(times) - HOUR, max(times)
+        sold, back = mine(A, a, b, False), mine(A, a, now, True); got, gone = mine(B, now - HOUR, now, True), mine(B, now - HOUR, now, False)
+        if sold - back >= 10 and back < .5 * sold and got - gone >= 10 and gone < .5 * got: out[who] = min(sold - back, got - gone)
+    return out
 
 
 def net(T, now, span=HOUR):
