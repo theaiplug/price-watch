@@ -81,3 +81,26 @@ jobs:
         with:
           path: sir-srf-watch/moves.json
           key: srf-moves-${{ github.run_id }}
+  # Tells the owner when an order fills. Reads one public address from a secret, no wallet key.
+  order-fills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: sir-srf-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: sir-srf-watch/fills.json
+          key: srf-fills-${{ github.run_id }}
+          restore-keys: srf-fills-
+      - run: python3 sir-srf-watch/fills.py
+        env:
+          SRF_WALLET: ${{ secrets.SRF_WALLET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: sir-srf-watch/fills.json
+          key: srf-fills-${{ github.run_id }}
