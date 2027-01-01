@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""SIR + SRF watcher: Telegram alerts only. It holds no wallet key and cannot trade. Free, public data only.
+"""SRF watcher, with its rival FART: Telegram alerts only. It holds no wallet key and cannot trade. Free, public data only.
 
 Alerts
-  - MOVE             market cap is 25% (SIR) / 35% (SRF) away from the last price card
+  - MOVE             market cap is 35% (SRF) / 30% (FART) away from the last price card
   - LINE             SRF's market cap crosses one of LINES; the same line stays quiet until the price is 5% back
   - BIG HOLDER OUT   a top-20 holder's balance falls 20%+ and by 0.25% / 0.5%+ of the supply
   - WATCHED WALLET   a named SRF wallet or the token lock changes
   - UNLOCK           3 days, 1 day and 1 hour before the lock ends, and when it ends
-  - LAUNCHES SLOWING fewer than half the launches in the last 3 hours than in the same 3 hours a day earlier
-  - ENGINE FADING    faucet or SAM (the two coins that pay SIR holders most) trades at under half its daily pace
   - ONE-WAY FLOW     SRF buyers or sellers, without the back-and-forth wallets, move 8%+ of the pool
 Cards: morning and evening (8 AM / 8 PM Central).
 The thresholds are starting points, not tested rules. Logs are public: print counts only, never message text.
@@ -22,9 +20,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SF = os.environ.get('STATE_FILE', os.path.join(HERE, 'state.json'))
 CT = ZoneInfo('America/Chicago')
 SIR, SRF = '9D1vMKCHxfQBju7bqTCMuYQTetGdkRZT4NZ3buHUpump', 'CvtYdhk24Wt33Mq6AB2ZiwP3GFvE388o9nv8ETFWxdz2'
-COIN = {'SIR': dict(mint=SIR, move=.25, min_pct=.25), 'SRF': dict(mint=SRF, move=.35, min_pct=.5)}
+FART = 'EHUK2zbKeDSX3L5nJdHrRUx6Lm6Ruf2kH2mmd1azCMQe'
+COIN = {'SRF': dict(mint=SRF, move=.35, min_pct=.5), 'FART': dict(mint=FART, move=.3, min_pct=.5)}
 LINES = {'SRF': tuple(float(x) for x in os.environ.get('SRF_LINES', '').split())}  # market caps, e.g. "10000 20000"; none set = no line alerts
-ENGINE = {'faucet': '6Hk8DBCo4XBVBVQSCcLEDZfTqU6bRdP6GxL5pVtVpump', 'SAM': 'EsFhxXxbuvWbNUVbhmdXkCfVXV9n69ULfrHVBmiPCMmE'}
 WALLETS = {'7XTcGUHf8vYp7MtRVVHrkBzbKxvnFjnjtwB6jpecsLGz': 'the dev wallet',
            '54bgtXFH6FfeYjffuXSaXsaUjCmohhZyfQYEMs4qikr2': 'the wallet that funded the dev'}
 LOCK, UNLOCK = 'CAtpUFmj9LcgBhNXFcaJgM3L5W7L7FpDnTUXVRGcyHcG', 1799366400  # Jan 8 2027 00:00 UTC
@@ -209,12 +207,6 @@ def check(st, now, M, P, F, B, W, tops, why=lambda *a: None):
             fired[f'unlock{h}'] = now; al.append(f'⏰ SRF UNLOCK IN {txt.upper()} OR LESS\n35.9M SRF (3.7%) unlocks Thu Jan 7, 6:00 PM CT and goes back to the dev.')
     if left <= 0 and not fired.get('unlock0'):
         fired['unlock0'] = now; al.append('🔓 SRF LOCK HAS ENDED\n35.9M SRF (3.7%) can now be moved by the dev. A move will show here.')
-    if P and once('launches', P['p3'] >= 15 and P['l3'] < .5 * P['p3'], 12):
-        al.append(f"🐢 SIR LAUNCHES SLOWING\n{P['l3']} coins in the last 3 hours, {P['p3']} in the same hours yesterday. Launches feed SIR holder rewards.")
-    for n in ENGINE:
-        m = M.get(n)
-        if m and once('engine' + n, m['age'] > 86400 and m['v24'] > 20000 and m['v6'] < .125 * m['v24'], 24):
-            al.append(f"🪫 {n} VOLUME FADING\n{usd(m['v6'])} in 6 hours against {usd(m['v24'])} in 24. It is one of the two coins that pay SIR holders most.")
     s = M.get('SRF')
     if F and s and s['liq'] and now - F['last'] < 1800:
         net = F['buy'] - F['sell']
@@ -230,7 +222,9 @@ def card(now, M, P, F, W):
         if m: L.append(f"{n}  {usd(m['mc'])}" + (f"  ({m['h24']:+.0f}% in 24h)" if m['h24'] is not None else '') + f"\nvolume {usd(m['v24'])} · pool {usd(m['liq'])}")
         else: L.append(f'{n}: price not read this time')
     if F: L.append(f"SRF trades, last {F['mins']:.0f} min\none-way buys {usd(F['buy'])} · one-way sells {usd(F['sell'])}\nback-and-forth: {F['churn']*100:.0f}% of volume")
-    if P: L.append(f"SIR launchpad\n{P['l24']} launches in 24h, {P['l3']} in the last 3h" + (f"\nSRF is #{P['rank']} of {P['coins']}, {P['infected']:,} wallets infected" if P['rank'] and P['infected'] is not None else ''))
+    a, b = M.get('SRF'), M.get('FART')
+    if a and b and a['mc']: L.append(f"FART is {b['mc']/a['mc']:.1f}x SRF")
+    if P and P['rank'] and P['infected'] is not None: L.append(f"SRF on SIR: #{P['rank']} of {P['coins']}, {P['infected']:,} wallets infected")
     x = [f"{WALLETS[w].replace('the ', '', 1)} {amt(b)}" for w, b in W.items() if w in WALLETS and b is not None]
     if now < UNLOCK: x.append(f'unlock in {(UNLOCK-now)/86400:.1f} days')
     if x: L.append('SRF watched: ' + ' · '.join(x))
@@ -239,7 +233,7 @@ def card(now, M, P, F, W):
 
 def send(blocks, now):
     d = datetime.fromtimestamp(now, CT)
-    text = '\n\n'.join([f"SIR + SRF · {d.strftime('%a %b')} {d.day}, {d.strftime('%I:%M %p').lstrip('0')} CT"] + blocks)
+    text = '\n\n'.join([f"SRF + FART · {d.strftime('%a %b')} {d.day}, {d.strftime('%I:%M %p').lstrip('0')} CT"] + blocks)
     if os.environ.get('DRY_RUN'): print(text); return True
     tok, chat = os.environ.get('TELEGRAM_BOT_TOKEN'), os.environ.get('TELEGRAM_CHAT_ID')
     if not tok or not chat: print('Telegram secrets missing'); return False
@@ -254,12 +248,12 @@ def main():
     try: st = json.load(open(SF))
     except (OSError, ValueError): st = {}
     first, now = not st, time.time()
-    M = {n: market(m) for n, m in [*((n, c['mint']) for n, c in COIN.items()), *ENGINE.items()]}
-    if first or now - st.get('tops_at', 0) > 6 * 3600:
+    M = {n: market(m) for n, m in ((n, c['mint']) for n, c in COIN.items())}
+    if first or now - st.get('tops_at', 0) > 6 * 3600 or not all(st.get('tops', {}).get(n) for n in COIN):
         new = {n: holders(c['mint'], M[n]['pools']) for n, c in COIN.items() if M.get(n)}
         st.setdefault('tops', {}).update({n: v for n, v in new.items() if v})
         if all(new.get(n) for n in COIN): st['tops_at'] = now
-    tops = st.get('tops', {})
+    tops = st['tops'] = {n: v for n, v in st.get('tops', {}).items() if n in COIN}
     B = balances([a for t in tops.values() for a in t] + [LOCK])
     W = {w: wallet_balance(w, SRF) for w in WALLETS}
     W[LOCK] = B.get(LOCK) if B else None

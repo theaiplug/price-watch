@@ -104,3 +104,25 @@ jobs:
         with:
           path: sir-srf-watch/fills.json
           key: srf-fills-${{ github.run_id }}
+  # Wallets that sell FART and buy SRF, and the other way around.
+  rotation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: sir-srf-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: sir-srf-watch/rotate.json
+          key: srf-rotate-${{ github.run_id }}
+          restore-keys: srf-rotate-
+      - run: python3 sir-srf-watch/rotate.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: sir-srf-watch/rotate.json
+          key: srf-rotate-${{ github.run_id }}
