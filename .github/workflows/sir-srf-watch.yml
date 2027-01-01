@@ -1,8 +1,6 @@
 name: sir-srf-watch
 # Runs after every live-watch run (about every 5 minutes) as its own job, so a problem here never touches live-watch.
 on:
-  push:
-    branches: [claude/loving-goldberg-yuguoq]
   workflow_run:
     workflows: [live-watch]
     types: [completed]
