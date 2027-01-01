@@ -1,0 +1,40 @@
+name: sir-srf-watch
+# Runs after every live-watch run (about every 5 minutes) as its own job, so a problem here never touches live-watch.
+on:
+  push:
+    branches: [claude/loving-goldberg-yuguoq]
+  workflow_run:
+    workflows: [live-watch]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: 'Send the card now'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: sir-srf-watch
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: sir-srf-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: sir-srf-watch/state.json
+          key: sir-srf-state-${{ github.run_id }}
+          restore-keys: sir-srf-state-
+      - run: python3 sir-srf-watch/watch.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ inputs.send_test && '1' || '' }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: sir-srf-watch/state.json
+          key: sir-srf-state-${{ github.run_id }}
