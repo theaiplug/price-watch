@@ -25,6 +25,16 @@ class T(unittest.TestCase):
     def test_wallet_and_lock(self):
         st = {}; run(st, W={D: 0, w.LOCK: 3.5e7}); a = run(st, W={D: 3.5e7, w.LOCK: 0})
         self.assertEqual(len(a), 2); self.assertIn('The dev wallet', a[0]); self.assertIn('came out of the lock', a[1])
+    def test_where_it_went(self):
+        b = lambda o, v, mint='M': dict(owner=o, mint=mint, uiTokenAmount=dict(uiAmountString=str(v)))
+        def go(*metas): out = dict(sold=0., usd=0., to={}, bought=0.); [w.add(out, x, 'me', 'M', ['pool']) for x in metas]; return w.story(out, 1e-5)
+        U = w.STABLE[0]
+        sale = dict(preTokenBalances=[b('me', 5e6), b('pool', 1e7), b('me', 0, U)], postTokenBalances=[b('me', 1e6), b('pool', 1.4e7), b('me', 120, U)])
+        sol = dict(preTokenBalances=[b('me', 5e6), b('pool', 1e7)], postTokenBalances=[b('me', 0), b('pool', 1.5e7)])
+        sent = dict(preTokenBalances=[b('me', 5e6)], postTokenBalances=[b('me', 0), b('Friend12345', 5e6)])
+        back = dict(preTokenBalances=[b('me', 0), b('pool', 1e7)], postTokenBalances=[b('me', 1e6), b('pool', 9e6)])
+        self.assertEqual(go(sale), 'Sold 4.0M for $120.'); self.assertEqual(go(sol), 'Sold 5.0M (about $50).'); self.assertEqual(go(sent), 'Sent 5.0M to wallet Frie…2345, not a sale.')
+        self.assertEqual(go(sale, sent, back), 'Sold 4.0M for $120. Sent 5.0M to wallet Frie…2345, not a sale. Bought 1.0M back.'); self.assertIsNone(go(back))
     def test_unlock_each_once(self):
         st = {}; n = sum(len(run(st, now=t)) for t in range(w.UNLOCK - 6 * 86400, w.UNLOCK + 7200, 300)); self.assertEqual(n, 4)
     def test_launches(self):

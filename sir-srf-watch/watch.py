@@ -28,6 +28,7 @@ ENGINE = {'faucet': '6Hk8DBCo4XBVBVQSCcLEDZfTqU6bRdP6GxL5pVtVpump', 'SAM': 'EsFh
 WALLETS = {'7XTcGUHf8vYp7MtRVVHrkBzbKxvnFjnjtwB6jpecsLGz': 'the dev wallet',
            '54bgtXFH6FfeYjffuXSaXsaUjCmohhZyfQYEMs4qikr2': 'the wallet that funded the dev'}
 LOCK, UNLOCK = 'CAtpUFmj9LcgBhNXFcaJgM3L5W7L7FpDnTUXVRGcyHcG', 1799366400  # Jan 8 2027 00:00 UTC
+STABLE = ('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')
 RPCS = ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com']
 T0 = time.time()
 
@@ -93,6 +94,45 @@ def wallet_balance(owner, mint):
     return None if r is None else sum(float(x['account']['data']['parsed']['info']['tokenAmount']['uiAmount'] or 0) for x in r['value'])
 
 
+def went(account, owner, mint, pools, since):
+    """Where a holder's coins went since a time: {'sold': n, 'usd': n, 'to': {owner: n}, 'bought': n}. None when it could not be read in full."""
+    sigs = rpc('getSignaturesForAddress', [account, {'limit': 60}])
+    if sigs is None: return None
+    sigs = [x for x in sigs if not x.get('err') and (x.get('blockTime') or 0) >= since]
+    if len(sigs) > 25: return None
+    out = dict(sold=0., usd=0., to={}, bought=0.)
+    for x in sigs:
+        t = rpc('getTransaction', [x['signature'], {'encoding': 'jsonParsed', 'maxSupportedTransactionVersion': 1}])
+        if not t: return None
+        add(out, t['meta'], owner, mint, pools)
+    return out
+
+
+def add(out, meta, owner, mint, pools):
+    d, cash = {}, 0.
+    for side, sign in (('preTokenBalances', -1), ('postTokenBalances', 1)):
+        for b in meta.get(side) or []:
+            v = sign * float(b['uiTokenAmount'].get('uiAmountString') or 0)
+            if b['mint'] == mint: d[b.get('owner')] = d.get(b.get('owner'), 0) + v
+            elif b.get('owner') == owner and b['mint'] in STABLE: cash += v
+    mine = d.pop(owner, 0)
+    if mine > 0: out['bought'] += mine; return
+    got = {k: v for k, v in d.items() if v > 0}; pool = sum(v for k, v in got.items() if k in pools)
+    if pool > 0 or cash > 0: out['sold'] -= mine; out['usd'] += max(cash, 0)
+    else:
+        for k, v in got.items(): out['to'][k] = out['to'].get(k, 0) + v
+
+
+def story(x, px):
+    """Plain words for went()."""
+    if not x or not (x['sold'] or x['to']): return None
+    L = []
+    if x['sold']: L.append(f"Sold {amt(x['sold'])}" + (f" for {usd(x['usd'])}" if x['usd'] >= 1 else f" (about {usd(x['sold']*px)})"))
+    if x['to']: k = max(x['to'], key=x['to'].get); L.append(f"Sent {amt(sum(x['to'].values()))} to " + (f"{len(x['to'])} wallets, most to " if len(x['to']) > 1 else 'wallet ') + short(k) + ', not a sale')
+    if x['bought'] >= .05 * (x['sold'] + sum(x['to'].values())): L.append(f"Bought {amt(x['bought'])} back")
+    return '. '.join(L) + '.'
+
+
 def flow(pool):
     """Last 300 SRF trades split into back-and-forth wallets (bought and sold similar sums) and one-way ones."""
     d = http(f'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/trades')
@@ -123,8 +163,8 @@ def pad():
                 rank=next((i + 1 for i, x in enumerate(rank) if x[2] == SRF), None), awake=bool(s and s[0][7] == 'awake'))
 
 
-def check(st, now, M, P, F, B, W, tops):
-    """All alert rules. Pure: changes st, returns the lines to send."""
+def check(st, now, M, P, F, B, W, tops, why=lambda *a: None):
+    """All alert rules. Changes st, returns the lines to send. why(coin, account or None, owner) says in words where coins went, or None."""
     al, ref, fired = [], st.setdefault('ref', {}), st.setdefault('fired', {})
     def once(key, on, hours):   # fires when a condition starts, then not again for `hours`
         if on and now - fired.get(key, 0) > hours * 3600: fired[key] = now; return True
@@ -149,7 +189,7 @@ def check(st, now, M, P, F, B, W, tops):
             cut = was - is_
             if was and cut / was >= .2 and cut / sup * 100 >= c['min_pct']:
                 old[a] = is_
-                al.append(f"🐋 {n} BIG HOLDER {'OUT' if is_ < .02 * was else 'CUT'}\n{short(owner)} moved or sold {amt(cut)} {n} ({cut/sup*100:.1f}% of supply, about {usd(cut*m['px'])}). Has {amt(is_)} left.")
+                al.append(f"🐋 {n} BIG HOLDER {'OUT' if is_ < .02 * was else 'CUT'}\n{short(owner)}: {why(n, a, owner) or 'down ' + amt(cut) + ', and I could not read yet whether it was sold or sent.'} That is {cut/sup*100:.1f}% of supply. Has {amt(is_)} left.")
         for a in [a for a in old if a not in tops.get(n, {})]: old.pop(a)
     wb = st.setdefault('wallets', {})
     for w, bal in W.items():
@@ -160,8 +200,9 @@ def check(st, now, M, P, F, B, W, tops):
         if abs(d) >= 1e6:
             wb[w] = bal; px = (M.get('SRF') or {}).get('px') or 0
             name = 'The locked tokens' if w == LOCK else f'{WALLETS[w]} ({short(w)})'.replace('the ', 'The ', 1)
-            act = 'came out of the lock' if w == LOCK else ('moved or sold' if d < 0 else 'received or bought')
-            al.append(f"👀 SRF WATCHED WALLET\n{name}: {amt(abs(d))} SRF {act} (about {usd(abs(d)*px)}). Now holds {amt(bal)}.")
+            said = why('SRF', None, w) if d < 0 and w != LOCK else None
+            act = 'came out of the lock' if w == LOCK else ('went out, not read yet whether sold or sent' if d < 0 else 'came in')
+            al.append(f"👀 SRF WATCHED WALLET\n{name}: {said or f'{amt(abs(d))} SRF {act} (about {usd(abs(d)*px)}).'} Now holds {amt(bal)}.")
     left = UNLOCK - now
     for h, txt in ((72, '3 days'), (24, '1 day'), (1, '1 hour')):
         if (h - (48 if h == 72 else 23 if h == 24 else 1)) * 3600 < left <= h * 3600 and not fired.get(f'unlock{h}'):
@@ -223,7 +264,13 @@ def main():
     W = {w: wallet_balance(w, SRF) for w in WALLETS}
     W[LOCK] = B.get(LOCK) if B else None
     P, F = pad(), flow(M['SRF']['pool']) if M.get('SRF') else None
-    al = check(st, now, M, P, F, B, W, tops)
+    since = st.get('ran', now - 900) - 120
+    def why(n, account, owner):
+        m = M.get(n)
+        if not account:
+            r = rpc('getTokenAccountsByOwner', [owner, {'mint': COIN[n]['mint']}, {'encoding': 'jsonParsed'}]); account = r['value'][0]['pubkey'] if r and r['value'] else None
+        return story(went(account, owner, COIN[n]['mint'], m['pools'], since), m['px']) if account and m else None
+    al = check(st, now, M, P, F, B, W, tops, why); st['ran'] = now
     d = datetime.fromtimestamp(now, CT); slot = f"{d.date()}-{'am' if d.hour < 20 else 'pm'}" if d.hour >= 8 else None
     due = first or os.environ.get('SEND_TEST') == '1' or (slot and slot != st.get('slot'))
     blocks = al + (card(now, M, P, F, W) if due else [])
