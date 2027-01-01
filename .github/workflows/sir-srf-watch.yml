@@ -59,3 +59,25 @@ jobs:
         with:
           path: sir-srf-watch/paper.json
           key: srf-paper-${{ github.run_id }}
+  # DexScreener payments and boosts, SIR campaigns. Its own job and state too.
+  team-moves:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: sir-srf-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: sir-srf-watch/moves.json
+          key: srf-moves-${{ github.run_id }}
+          restore-keys: srf-moves-
+      - run: python3 sir-srf-watch/moves.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: sir-srf-watch/moves.json
+          key: srf-moves-${{ github.run_id }}
