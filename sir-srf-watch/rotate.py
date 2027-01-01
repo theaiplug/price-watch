@@ -60,8 +60,8 @@ def main():
     quiet = lambda k: now - st['fired'].get(k, 0) > HOUR
     if first and all(ok): msg = ['🔄 ROTATION WATCH IS ON (FART and SRF)\n' + line]
     elif all(ok):
-        if len(inn) >= 3 and a >= 75 and a >= 2 * b and quiet('in'): st['fired']['in'] = now; msg = ['🔄🟢 MONEY MOVING FROM FART INTO SRF\n' + line]
-        elif len(out) >= 3 and b >= 75 and b >= 2 * a and quiet('out'): st['fired']['out'] = now; msg = ['🔄🔴 MONEY MOVING FROM SRF INTO FART\n' + line]
+        if (len(inn) >= 3 and a >= 75 or a >= 200) and a >= 2 * b and quiet('in'): st['fired']['in'] = now; msg = ['🔄🟢 MONEY MOVING FROM FART INTO SRF\n' + line]
+        elif (len(out) >= 3 and b >= 75 or b >= 200) and b >= 2 * a and quiet('out'): st['fired']['out'] = now; msg = ['🔄🔴 MONEY MOVING FROM SRF INTO FART\n' + line]
     sent = w.send(msg, now) if msg else True
     print(json.dumps(dict(read=ok, srf=len(S), fart=len(F), into=len(inn), outof=len(out), messages=len(msg), sent=sent)))
     if not sent: raise SystemExit(1)
