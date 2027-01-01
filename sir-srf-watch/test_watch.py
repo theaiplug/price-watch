@@ -11,10 +11,10 @@ class T(unittest.TestCase):
         self.assertIn('SRF UP 50%', run(st, M=M)[0]); self.assertEqual(run(st, M=M), [])
     def test_lines(self):
         w.LINES['SRF'] = (1e4, 1e5); self.addCleanup(w.LINES.update, SRF=())
-        st = {}; r = lambda mc: [a.split(chr(10))[0] for a in run(st, M={'SRF': m(mc)}) if 'LINE' in a]
+        st = {}; r = lambda mc: [a.split(chr(10))[0] for a in run(st, M={'SRF': m(mc)}) if '🎯' in a]
         self.assertEqual([r(x) for x in (5e4, 1.01e5, 9.8e4, 1.01e5, 9e4, 1.02e5, 1.06e5, 5e4, 9e3, 1.02e4, 1.1e4)],
-                         [[], ['🎯 SRF ABOVE YOUR $100K LINE'], [], [], ['🎯 SRF BELOW YOUR $100K LINE'], [], ['🎯 SRF ABOVE YOUR $100K LINE'],
-                          ['🎯 SRF BELOW YOUR $100K LINE'], ['🎯 SRF BELOW YOUR $10K LINE'], [], ['🎯 SRF ABOVE YOUR $10K LINE']])
+                         [[], ['🎯 SRF ABOVE $100K'], [], [], ['🎯 SRF BELOW $100K'], [], ['🎯 SRF ABOVE $100K'],
+                          ['🎯 SRF BELOW $100K'], ['🎯 SRF BELOW $10K'], [], ['🎯 SRF ABOVE $10K']])
     def test_failed_reads_are_silent(self):
         st = {}; T = {'SIR': {'a': 'owner1234'}}; run(st, B={'a': 5e7}, tops=T, W={D: 5e6})
         self.assertEqual(run(st, M={}, B=None, tops=T, W={D: None}), [])

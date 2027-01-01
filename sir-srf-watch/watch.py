@@ -140,7 +140,7 @@ def check(st, now, M, P, F, B, W, tops):
             up, down = m['mc'] >= x * (1.05 if side.get(k + 'hit') else 1), m['mc'] <= x * (.95 if side.get(k + 'hit') else 1)
             if (side[k] < 0 and up) or (side[k] > 0 and down):
                 side[k] *= -1; side[k + 'hit'] = 1
-                al.append(f"🎯 {n} {'ABOVE' if side[k] > 0 else 'BELOW'} YOUR {usd(x).replace('.0K', 'K')} LINE\n{usd(m['mc'])} market cap now")
+                al.append(f"🎯 {n} {'ABOVE' if side[k] > 0 else 'BELOW'} {usd(x).replace('.0K', 'K')}\n{usd(m['mc'])} market cap now")
         old, sup = st.setdefault('top', {}).setdefault(n, {}), m['mc'] / m['px']
         for a, owner in tops.get(n, {}).items():
             if B is None or a not in B: continue

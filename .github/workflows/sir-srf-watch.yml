@@ -30,6 +30,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SRF_LINES: '26000 31000 43000 55000 75000'
           SEND_TEST: ${{ inputs.send_test && '1' || '' }}
       - uses: actions/cache/save@v4
         if: success()
