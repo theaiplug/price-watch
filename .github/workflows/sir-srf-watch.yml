@@ -152,3 +152,25 @@ jobs:
         with:
           path: sir-srf-watch/fomo.json
           key: srf-fomo-${{ github.run_id }}
+  # Two FOMO users' public wallets: when they buy or sell SRF.
+  follow-wallets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: sir-srf-watch
+      - uses: actions/cache/restore@v4
+        with:
+          path: sir-srf-watch/follow.json
+          key: srf-follow-${{ github.run_id }}
+          restore-keys: srf-follow-
+      - run: python3 sir-srf-watch/follow.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: sir-srf-watch/follow.json
+          key: srf-follow-${{ github.run_id }}
